@@ -1,9 +1,9 @@
 {
   "id": "pdf-web-reader",
-  "name": "PDF Web Reader",
-  "version": "0.14.0",
+  "name": "a2 PDF Reader",
+  "version": "0.15.2",
   "minAppVersion": "1.14.4",
   "description": "Read vault PDFs, edit annotations, and optionally learn English vocabulary offline.",
-  "author": "XxX-42",
+  "author": "jiajia",
   "isDesktopOnly": false
 }

@@ -1,5 +1,7 @@
 # Obsidian PDF Web Reader
 
+**当前 Mac 安装包为 0.15.2**，见 [三文件安装包](dist/pdf-web-reader/)。右键原地松开查词，右键拖动擦除，空白处右键打开菜单。此次提交归档了本机已验证的安装产物，仓库源码的构建基线仍为 0.14.0。
+
 这是一个可离线使用的 Obsidian 插件，内含经过修改的 Mozilla PDF.js Viewer。它可以打开 Vault 中的 PDF，并将本插件的批注保存到可同步的外部操作日志中。日常编辑期间，原始 PDF 的字节内容保持不变。运行时不需要本地 Web 服务器、外部浏览器、Python、单独安装的 Node.js 或网络服务。
 
 **0.13.0 开发候选**在 `9c361330` 上加入只读语义锚点适配、批注列表搜索／类型筛选，以及明确确认后才落盘的学习草稿。独立学习条目复用现有事务、分片存储和 History，Today Review 聚合词汇与学习条目，Source 复用已有 PDF UUID／Reader Anchor 和 Markdown 精确定位。没有新增批注数据库、改写 PDF、改变 WAL 或迁移 Vocabulary 身份。新 Reader 链接保留现有 `docKey/obdoc` 字段以支持路径变化，旧精简链接仍可读。
