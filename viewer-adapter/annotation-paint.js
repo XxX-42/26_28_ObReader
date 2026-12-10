@@ -119,6 +119,12 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     return `M${left} ${top}H${right}V${bottom}H${left}Z`;
   }
 
+  function baselineInsetFor(lineHeight) {
+    // The TextLayer line box is centered above the visible ink. Move the
+    // paint towards the baseline without changing its height.
+    return lineHeight / 6;
+  }
+
   function pageTextLines(page, wrapper, viewport) {
     const layer = page.querySelector(".textLayer");
     if (!layer?.firstElementChild || !viewport) return null;
@@ -165,9 +171,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
       top = Math.max(top, best.top);
       bottom = Math.min(bottom, best.bottom);
     }
-    // The TextLayer line box is centered above the visible ink. Calibrate
-    // the paint towards the baseline in page units, keeping its height.
-    const baselineInset = best ? (best.bottom - best.top) / 6 : 0;
+    const baselineInset = best ? baselineInsetFor(best.bottom - best.top) : 0;
     return { left, right, top, bottom, height: bottom - top, middle: (top + bottom) / 2, baselineInset };
   }
 
@@ -307,7 +311,8 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     }
     if (!ranges.length) return "";
     const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
-    const rotated = ["90", "270"].includes(layer.getAttribute("data-main-rotation"));
+    const rotation = Number(layer.getAttribute("data-main-rotation"));
+    const sideways = rotation === 90 || rotation === 270;
     const result = [];
     for (let text; (text = walker.nextNode());) {
       if (!text.length || text.parentElement.closest('[role="img"]')) continue;
@@ -321,15 +326,20 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         fragment.setEnd(text, end);
         const span = text.parentElement.closest("span");
         const line = span?.getBoundingClientRect();
+        const inset = baselineInsetFor((sideways ? line?.width : line?.height) ?? 0);
+        const dx = sideways ? inset * (rotation === 90 ? -1 : 1) : 0;
+        const dy = sideways ? 0 : inset * (rotation === 180 ? -1 : 1);
         for (const rect of fragment.getClientRects()) {
-          const x0 = Math.max(page.left, rect.left, rotated && line?.width ? line.left : -Infinity);
-          const x1 = Math.min(page.right, rect.right, rotated && line?.width ? line.right : Infinity);
-          const y0 = Math.max(page.top, rect.top, !rotated && line?.height ? line.top : -Infinity);
-          const y1 = Math.min(page.bottom, rect.bottom, !rotated && line?.height ? line.bottom : Infinity);
-          if (x1 <= x0 || y1 <= y0) continue;
+          const x0 = Math.max(rect.left, sideways && line?.width ? line.left : -Infinity);
+          const x1 = Math.min(rect.right, sideways && line?.width ? line.right : Infinity);
+          const y0 = Math.max(rect.top, !sideways && line?.height ? line.top : -Infinity);
+          const y1 = Math.min(rect.bottom, !sideways && line?.height ? line.bottom : Infinity);
+          const leftEdge = Math.max(page.left, x0 + dx), rightEdge = Math.min(page.right, x1 + dx);
+          const topEdge = Math.max(page.top, y0 + dy), bottomEdge = Math.min(page.bottom, y1 + dy);
+          if (rightEdge <= leftEdge || bottomEdge <= topEdge) continue;
           const norm = (value, origin, size) => ((value - origin) / size).toFixed(7);
-          const left = norm(x0, page.left, page.width), right = norm(x1, page.left, page.width);
-          const top = norm(y0, page.top, page.height), bottom = norm(y1, page.top, page.height);
+          const left = norm(leftEdge, page.left, page.width), right = norm(rightEdge, page.left, page.width);
+          const top = norm(topEdge, page.top, page.height), bottom = norm(bottomEdge, page.top, page.height);
           result.push(`M${left} ${top}H${right}V${bottom}H${left}Z`);
         }
       }

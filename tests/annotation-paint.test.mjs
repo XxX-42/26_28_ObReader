@@ -123,7 +123,9 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
       const basis = { width: 440, height: 255, transform: [1, 0, 0, 1, 0, 0], convertToViewportPoint: (x, y) => [x, y] };
       const livePage = { viewport: { width: 440, height: 255, scale: 1, rotation: 0, clone: () => basis } };
       pg.style.width = "440px";
-      pg.querySelector(".textLayer").insertAdjacentHTML("beforeend",
+      const textLayer = pg.querySelector(".textLayer");
+      textLayer.removeAttribute("data-main-rotation");
+      textLayer.insertAdjacentHTML("beforeend",
         '<span style="left:285px;top:120px;width:130px;font-size:18px;--font-height:18px">A separate phrase</span>');
       const isolated = { serialize: () => ({ quadPoints: quad(300, 114, 405, 144) }) };
       createMark(20, [0, 0, 0.65, 0.4], "#ff4f5f", 0.4);
@@ -158,6 +160,22 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
     assert.deepEqual(rgb(350, 149), red, "the full height moves toward the baseline");
     assert.deepEqual(rgb(350, 152), [255, 255, 255, 255], "the shift does not extend the highlight");
     assert.deepEqual(rgb(280, 137), [255, 255, 255, 255], "disjoint phrases stay separate");
+    await page.evaluate(() => {
+      const phrase = document.querySelector('span[style*="--font-height"]');
+      const range = document.createRange();
+      range.selectNodeContents(phrase);
+      document.getSelection().addRange(range);
+    });
+    await page.waitForSelector("svg[data-obreader-paint=selection] path");
+    const bands = await page.evaluate(() => {
+      const preview = document.querySelector("[data-obreader-paint=selection] path").getBBox();
+      const saved = [...document.querySelectorAll("[data-obreader-paint=highlights] defs > path")]
+        .find(path => path.getAttribute("d").startsWith("M300 ")).getBBox();
+      return [preview.y * 255, (preview.y + preview.height) * 255, saved.y, saved.y + saved.height];
+    });
+    assert.ok(Math.abs(bands[0] - bands[2]) < 0.1, "drag preview and saved highlight have the same top edge");
+    assert.ok(Math.abs(bands[1] - bands[3]) < 0.1, "drag preview and saved highlight have the same bottom edge");
+    await page.evaluate(() => document.getSelection().removeAllRanges());
     await page.evaluate(() => rotateMark());
     await page.waitForFunction(() => document.querySelector("[data-obreader-paint=highlights] path")?.getAttribute("transform")?.startsWith("matrix(0 1"));
     rgb = await capture();
