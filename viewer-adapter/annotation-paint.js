@@ -131,14 +131,26 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     const stack = [];
     let fontState = { size: 0, matrixWidth: 0, scale: 1, char: 0, word: 0 };
     let horizontal = false, x = 0, lineX = 0, text = "", starts = [];
+    function rememberRun(value, positions) {
+      if (value.length < 2) return;
+      const first = positions[0], width = positions.at(-1) - first;
+      const edges = positions.map(position => (position - first) / width);
+      const prior = runs.get(value);
+      if (prior === undefined) runs.set(value, edges);
+      else if (!prior || prior.some((f, i) => Math.abs(f - edges[i]) > 0.002)) runs.set(value, null);
+    }
     function flush() {
       if (text.length > 1 && starts.length === text.length && x > starts.at(-1) &&
           starts.every((start, i) => !i || start > starts[i - 1])) {
-        const first = starts[0], width = x - first;
-        const edges = [...starts, x].map(start => (start - first) / width);
-        const prior = runs.get(text);
-        if (prior === undefined) runs.set(text, edges);
-        else if (!prior || prior.some((f, i) => Math.abs(f - edges[i]) > 0.002)) runs.set(text, null);
+        const positions = [...starts, x];
+        rememberRun(text, positions);
+        // The TextLayer can put an edge space in its own text item even
+        // when the PDF draws it in the same run as the adjacent characters.
+        const trimmed = text.trim();
+        if (trimmed !== text) {
+          const start = text.length - text.trimStart().length;
+          rememberRun(trimmed, positions.slice(start, start + trimmed.length + 1));
+        }
       }
       text = "";
       starts = [];

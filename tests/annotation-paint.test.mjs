@@ -149,8 +149,8 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
         commonObjs: { has: () => true, get: () => ({ fontMatrix: [0.001] }) },
         getOperatorList: async () => ({ fnArray: [1, 3, 4, 5, 2], argsArray: [
           null, ["documentFont", 20], [[1, 0, 0, -1, 0, 0]],
-          [[{ unicode: "W", width: 500 }, { unicode: "i", width: 100 },
-            { unicode: "y", width: 900 }, { unicode: "a", width: 500 }]], null,
+          [[{ unicode: " ", width: 250 }, { unicode: "W", width: 500 }, { unicode: "i", width: 100 },
+            { unicode: "y", width: 900 }, { unicode: "a", width: 500 }, { unicode: " ", width: 250 }]], null,
         ] }),
       };
       createMark(20, [0, 0, 0.65, 0.4], "#ff4f5f", 0.4);
@@ -223,6 +223,19 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
     assert.ok(Math.abs(horizontal[1] - horizontal[3]) < 0.1, "the same PDF character ends both shapes");
     assert.ok(Math.abs(horizontal[1] - horizontal[5]) < 0.1, "the preview uses PDF glyph advances");
     assert.ok(Math.abs(horizontal[0] - horizontal[6]) > 1, "the PDF and browser advances differ in the fixture");
+    await page.evaluate(() => {
+      const range = document.createRange(), text = document.querySelector("#pdf-advances").firstChild;
+      range.setStart(text, 1);
+      range.setEnd(text, 2);
+      document.getSelection().removeAllRanges();
+      document.getSelection().addRange(range);
+    });
+    await page.waitForFunction(() => {
+      const preview = document.querySelector("[data-obreader-paint=selection] path")?.getBBox();
+      const spanWidth = document.querySelector("#pdf-advances").getBoundingClientRect().width;
+      return preview && Math.abs(preview.width * 440 - spanWidth * 0.05) < 0.1;
+    });
+    assert.equal(await page.evaluate(() => document.getSelection().toString()), "i");
     await page.evaluate(() => document.getSelection().removeAllRanges());
     await page.evaluate(() => rotateMark());
     await page.waitForFunction(() => document.querySelector("[data-obreader-paint=highlights] path")?.getAttribute("transform")?.startsWith("matrix(0 1"));
