@@ -26990,31 +26990,40 @@ ${rows}`;
           });
           const memoryStartup = rootMissing && options.memoryStartup && options.onStartupReady;
           if (memoryStartup) {
+            let startupPackReady = false;
             if (verifiedPayload.startupPack) {
-              if (typeof verifiedPayload.startupPack !== "string" || verifiedPayload.startupPack.length > Math.ceil(MAX_TOTAL_SIZE / 3) * 4) {
-                throw new Error("Invalid startup asset pack size");
+              try {
+                if (typeof verifiedPayload.startupPack !== "string" || verifiedPayload.startupPack.length > Math.ceil(MAX_TOTAL_SIZE / 3) * 4) {
+                  throw new Error("Invalid startup asset pack size");
+                }
+                const decompressStarted = assetNow();
+                const packed = await decompressBounded(
+                  decodeCanonicalBase64(verifiedPayload.startupPack, "startup pack"),
+                  { path: "startup pack", size: verifiedPayload.files.reduce((size, file) => size + file.size, 0) }
+                );
+                metrics.decompressMs += assetNow() - decompressStarted;
+                let offset = 0;
+                const entries = verifiedPayload.files.map((file) => {
+                  const bytes = packed.subarray(offset, offset + file.size);
+                  offset += file.size;
+                  return { file, bytes };
+                });
+                await forEachConcurrent(entries, async ({ file, bytes }) => {
+                  const started = assetNow();
+                  if (await assetDigest(bytes) !== file.sha256) throw new Error(`Startup asset failed integrity verification: ${file.path}`);
+                  metrics.hashMs += assetNow() - started;
+                });
+                for (const { file, bytes } of entries) {
+                  metrics.decodedFiles += 1;
+                  metrics.decodedBytes += bytes.byteLength;
+                  memoryFiles.set(file.path, bytes);
+                }
+                startupPackReady = true;
+              } catch {
+                // The individual assets are independently verified by decode().
               }
-              const decompressStarted = assetNow();
-              const packed = await decompressBounded(
-                decodeCanonicalBase64(verifiedPayload.startupPack, "startup pack"),
-                { path: "startup pack", size: verifiedPayload.files.reduce((size, file) => size + file.size, 0) }
-              );
-              metrics.decompressMs += assetNow() - decompressStarted;
-              let offset = 0;
-              const entries = verifiedPayload.files.map((file) => {
-                const bytes = packed.subarray(offset, offset + file.size);
-                offset += file.size;
-                return { file, bytes };
-              });
-              await forEachConcurrent(entries, async ({ file, bytes }) => {
-                const started = assetNow();
-                if (await assetDigest(bytes) !== file.sha256) throw new Error(`Startup asset failed integrity verification: ${file.path}`);
-                metrics.hashMs += assetNow() - started;
-                metrics.decodedFiles += 1;
-                metrics.decodedBytes += bytes.byteLength;
-                memoryFiles.set(file.path, bytes);
-              });
-            } else {
+            }
+            if (!startupPackReady) {
               await forEachConcurrent(verifiedPayload.files.filter(isStartup), async (file) => {
                 memoryFiles.set(file.path, await decode(file));
               });
@@ -96495,4 +96504,4 @@ module.exports = class PdfWebReaderPlugin extends Plugin {
   }
 };
 
-module.exports.prototype.prepareVocabularyResource = function(id) { return __vocabResources.ensureResource(this.app.vault.adapter.getBasePath(), 'pdf-web-reader', id); };
+module.exports.prototype.prepareVocabularyResource = function(id) { return __vocabResources.ensureResource(this.app.vault.adapter.getBasePath(), this.manifest.id, id); };
