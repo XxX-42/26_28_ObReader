@@ -127,10 +127,36 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
       textLayer.removeAttribute("data-main-rotation");
       textLayer.insertAdjacentHTML("beforeend",
         '<span style="left:285px;top:120px;width:130px;font-size:18px;--font-height:18px">A separate phrase</span>');
+      textLayer.insertAdjacentHTML("beforeend",
+        '<span id="pdf-advances" style="left:30px;top:95px;font-size:18px;--font-height:18px">Wiya</span>');
       const isolated = { serialize: () => ({ quadPoints: quad(300, 114, 405, 144) }) };
+      const advanceSpan = textLayer.querySelector("#pdf-advances");
+      const canvas = pg.querySelector(".canvasWrapper").getBoundingClientRect();
+      const caret = index => {
+        const range = document.createRange();
+        range.setStart(advanceSpan.firstChild, index);
+        range.collapse(true);
+        return range.getBoundingClientRect().x - canvas.left;
+      };
+      const browserStart = caret(1), browserEnd = caret(3);
+      const advanceRect = advanceSpan.getBoundingClientRect();
+      const documentStart = advanceRect.left - canvas.left;
+      window.expectedHorizontal = [documentStart + advanceRect.width / 4,
+        documentStart + advanceRect.width * 3 / 4, browserStart, browserEnd];
+      const adjusted = { serialize: () => ({ quadPoints: quad(browserStart, 91, browserEnd, 117) }) };
+      window.pdfjsLib = { OPS: { beginText: 1, endText: 2, setFont: 3, setTextMatrix: 4, showText: 5 } };
+      livePage.pdfPage = {
+        commonObjs: { has: () => true, get: () => ({ fontMatrix: [0.001] }) },
+        getOperatorList: async () => ({ fnArray: [1, 3, 4, 5, 2], argsArray: [
+          null, ["documentFont", 20], [[1, 0, 0, -1, 0, 0]],
+          [[{ unicode: "W", width: 500 }, { unicode: "i", width: 100 },
+            { unicode: "y", width: 900 }, { unicode: "a", width: 500 }]], null,
+        ] }),
+      };
       createMark(20, [0, 0, 0.65, 0.4], "#ff4f5f", 0.4);
       createMark(21, [300 / 440, 114 / 255, 105 / 440, 30 / 255], "#ff4f5f", 0.4);
-      const editors = { "annotation-20": native, "annotation-21": isolated };
+      createMark(22, [browserStart / 440, 91 / 255, (browserEnd - browserStart) / 440, 26 / 255], "#ff4f5f", 0.4);
+      const editors = { "annotation-20": native, "annotation-21": isolated, "annotation-22": adjusted };
       window.alignedPaint = installObReaderAnnotationPaint({
         getApp: () => ({ pdfViewer: { viewer, getPageView: () => livePage },
           pdfDocument: { annotationStorage: { getRawValue: id => editors[id] } } }),
@@ -175,6 +201,28 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
     });
     assert.ok(Math.abs(bands[0] - bands[2]) < 0.1, "drag preview and saved highlight have the same top edge");
     assert.ok(Math.abs(bands[1] - bands[3]) < 0.1, "drag preview and saved highlight have the same bottom edge");
+    await page.evaluate(() => {
+      const range = document.createRange(), text = document.querySelector("#pdf-advances").firstChild;
+      range.setStart(text, 1);
+      range.setEnd(text, 3);
+      document.getSelection().removeAllRanges();
+      document.getSelection().addRange(range);
+    });
+    await page.waitForFunction(() => {
+      const preview = document.querySelector("[data-obreader-paint=selection] path")?.getBBox();
+      return preview && Math.abs(preview.x * 440 - expectedHorizontal[0]) < 0.1;
+    });
+    const horizontal = await page.evaluate(() => {
+      const preview = document.querySelector("[data-obreader-paint=selection] path").getBBox();
+      const saved = [...document.querySelectorAll("[data-obreader-paint=highlights] defs > path")]
+        .map(path => path.getBBox()).find(rect => Math.abs(rect.y - 98) < 0.1);
+      return [preview.x * 440, (preview.x + preview.width) * 440, saved?.x,
+        saved && saved.x + saved.width, ...expectedHorizontal];
+    });
+    assert.ok(Math.abs(horizontal[0] - horizontal[2]) < 0.1, "the same PDF character starts both shapes");
+    assert.ok(Math.abs(horizontal[1] - horizontal[3]) < 0.1, "the same PDF character ends both shapes");
+    assert.ok(Math.abs(horizontal[1] - horizontal[5]) < 0.1, "the preview uses PDF glyph advances");
+    assert.ok(Math.abs(horizontal[0] - horizontal[6]) > 1, "the PDF and browser advances differ in the fixture");
     await page.evaluate(() => document.getSelection().removeAllRanges());
     await page.evaluate(() => rotateMark());
     await page.waitForFunction(() => document.querySelector("[data-obreader-paint=highlights] path")?.getAttribute("transform")?.startsWith("matrix(0 1"));

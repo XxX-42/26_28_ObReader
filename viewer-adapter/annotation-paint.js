@@ -16,6 +16,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
   const generated = new Set();
   const textShapes = new WeakMap();
   const textLines = new WeakMap();
+  const pageAdvances = new WeakMap();
   let observedViewer, activeDocument, checkedLegacyLimit = 0, serial = 0, frame = 0;
 
   function resetOwnership() {
@@ -125,6 +126,102 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     return lineHeight / 6;
   }
 
+  function readGlyphAdvances(page, { fnArray, argsArray }, ops) {
+    const runs = new Map();
+    const stack = [];
+    let fontState = { size: 0, matrixWidth: 0, scale: 1, char: 0, word: 0 };
+    let horizontal = false, x = 0, lineX = 0, text = "", starts = [];
+    function flush() {
+      if (text.length > 1 && starts.length === text.length && x > starts.at(-1) &&
+          starts.every((start, i) => !i || start > starts[i - 1])) {
+        const first = starts[0], width = x - first;
+        const edges = [...starts, x].map(start => (start - first) / width);
+        const prior = runs.get(text);
+        if (prior === undefined) runs.set(text, edges);
+        else if (!prior || prior.some((f, i) => Math.abs(f - edges[i]) > 0.002)) runs.set(text, null);
+      }
+      text = "";
+      starts = [];
+    }
+    for (const [i, fn] of fnArray.entries()) {
+      const args = argsArray[i];
+      switch (fn) {
+        case ops.save: stack.push({ ...fontState }); break;
+        case ops.restore: flush(); fontState = stack.pop() ?? fontState; break;
+        case ops.beginText:
+        case ops.endText:
+          flush(); horizontal = false; x = lineX = 0; break;
+        case ops.setTextMatrix: {
+          flush();
+          const [a, b, c, d] = args[0] ?? [];
+          horizontal = a > 0 && d !== 0 && b === 0 && c === 0;
+          x = lineX = 0;
+          break;
+        }
+        case ops.moveText:
+        case ops.setLeadingMoveText:
+          if (args[1] !== 0 || lineX + args[0] <= (starts.at(-1) ?? -Infinity)) flush();
+          x = lineX += args[0];
+          break;
+        case ops.nextLine: flush(); x = lineX; break;
+        case ops.setCharSpacing: fontState.char = args[0]; break;
+        case ops.setWordSpacing: fontState.word = args[0]; break;
+        case ops.setHScale: flush(); fontState.scale = args[0] / 100; break;
+        case ops.setFont: {
+          flush();
+          const font = page.commonObjs?.has(args[0]) ? page.commonObjs.get(args[0]) : null;
+          fontState.size = args[1];
+          fontState.matrixWidth = !font || font.vertical || font.isType3Font ? 0 : font.fontMatrix?.[0] ?? 0.001;
+          break;
+        }
+        case ops.showText: {
+          const { size, matrixWidth, scale, char, word } = fontState;
+          if (!horizontal || size <= 0 || matrixWidth <= 0 || scale <= 0) break;
+          for (const glyph of args[0] ?? []) {
+            if (typeof glyph === "number") {
+              x -= glyph * size * scale / 1000;
+              continue;
+            }
+            if (typeof glyph?.unicode !== "string" || glyph.unicode.length !== 1 || !Number.isFinite(glyph.width)) {
+              // A single PDF glyph can cover several Unicode characters.
+              // Keep the browser's caret positions for ambiguous runs.
+              text += "\0";
+              continue;
+            }
+            starts.push(x);
+            text += glyph.unicode;
+            x += (glyph.width * size * matrixWidth + char + (glyph.isSpace ? word : 0)) * scale;
+          }
+          break;
+        }
+      }
+    }
+    flush();
+    return runs;
+  }
+
+  function advancesFor(view) {
+    const page = view?.pdfPage, ops = globalThis.pdfjsLib?.OPS;
+    if (!page?.getOperatorList || !ops || (view.renderingState != null && view.renderingState !== 3)) return null;
+    let entry = pageAdvances.get(page);
+    if (!entry) {
+      entry = { runs: null };
+      pageAdvances.set(page, entry);
+      void page.getOperatorList().then(list => {
+        entry.runs = readGlyphAdvances(page, list, ops);
+        schedule();
+      }).catch(() => {});
+    }
+    return entry.runs;
+  }
+
+  function runFor(span, advances) {
+    const text = span?.firstChild;
+    if (text?.nodeType !== Node.TEXT_NODE || text.nextSibling ||
+        !/^[\p{Script=Latin}\p{Script=Common}]+$/u.test(text.data) || span.dir === "rtl") return null;
+    return advances?.get(text.data) ?? null;
+  }
+
   function pageTextLines(page, wrapper, viewport) {
     const layer = page.querySelector(".textLayer");
     if (!layer?.firstElementChild || !viewport) return null;
@@ -147,7 +244,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         case 270: [x0, y0, x1, y1] = [1 - y1, x0, 1 - y0, x1]; break;
       }
       const left = x0 * basis.width, right = x1 * basis.width, top = y0 * basis.height, bottom = y1 * basis.height;
-      boxes.push({ left, right, top, bottom, middle: (top + bottom) / 2 });
+      boxes.push({ left, right, top, bottom, middle: (top + bottom) / 2, span, rect: r, rotation: viewport.rotation });
     }
     boxes.sort((a, b) => a.middle - b.middle);
     const lines = { key, boxes };
@@ -155,7 +252,44 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     return lines;
   }
 
-  function fitTextBand(left, right, top, bottom, lines) {
+  function storedTextEdge(edge, top, bottom, lines, advances) {
+    if (!advances) return edge;
+    const middle = (top + bottom) / 2;
+    let nearest = 0.25, result = edge;
+    for (const line of lines ?? []) {
+      if (line.middle > middle + (bottom - top) * 0.36) break;
+      if (Math.abs(line.middle - middle) > (bottom - top) * 0.36 ||
+          edge < line.left - nearest || edge > line.right + nearest) continue;
+      const run = runFor(line.span, advances);
+      if (!run) continue;
+      if (!line.carets) {
+        const range = document.createRange();
+        const sideways = line.rotation === 90 || line.rotation === 270;
+        const backwards = line.rotation === 180 || line.rotation === 270;
+        const first = sideways ? line.rect.top : line.rect.left;
+        const size = sideways ? line.rect.height : line.rect.width;
+        line.carets = run.map((_, i) => {
+          range.setStart(line.span.firstChild, i);
+          range.collapse(true);
+          const rect = range.getClientRects()[0];
+          if (!rect) return NaN;
+          const position = sideways ? rect.top : rect.left;
+          const fraction = (position - first) / size;
+          return line.left + (line.right - line.left) * (backwards ? 1 - fraction : fraction);
+        });
+      }
+      for (const [i, caret] of line.carets.entries()) {
+        const delta = Math.abs(caret - edge);
+        if (delta < nearest) {
+          nearest = delta;
+          result = line.left + (line.right - line.left) * run[i];
+        }
+      }
+    }
+    return result;
+  }
+
+  function fitTextBand(left, right, top, bottom, lines, advances) {
     const center = (top + bottom) / 2;
     let best, distance = (bottom - top) * 0.36;
     for (const line of lines ?? []) {
@@ -167,6 +301,9 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         distance = delta;
       }
     }
+    const start = storedTextEdge(left, top, bottom, lines, advances);
+    const end = storedTextEdge(right, top, bottom, lines, advances);
+    if (end > start) { left = start; right = end; }
     if (best) {
       top = Math.max(top, best.top);
       bottom = Math.min(bottom, best.bottom);
@@ -175,12 +312,12 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     return { left, right, top, bottom, height: bottom - top, middle: (top + bottom) / 2, baselineInset };
   }
 
-  function normalizedEditorPath(native, viewport, original, lines) {
+  function normalizedEditorPath(native, viewport, original, lines, advances) {
     if (!native?.serialize || !viewport?.clone) return "";
     const basis = viewport.clone({ scale: 1, rotation: 0 });
     const key = original + "|" + basis.transform.join(",");
     const cached = textShapes.get(native);
-    if (cached?.key === key && cached.lines === lines) return cached.path;
+    if (cached?.key === key && cached.lines === lines && cached.advances === advances) return cached.path;
     const quads = native.serialize()?.quadPoints;
     let path = "";
     if (quads?.length >= 8 && quads.length % 8 === 0) {
@@ -193,14 +330,14 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         // Retain the native outline for skewed, non-rectangular or invalid quads.
         if (!(right > left && bottom > top) || !corners.every(([x, y]) =>
           (x === left || x === right) && (y === top || y === bottom))) break;
-        const band = fitTextBand(left, right, top, bottom, lines?.boxes);
+        const band = fitTextBand(left, right, top, bottom, lines?.boxes, advances);
         if (band.height <= 0) break;
         if (quads.length === 8 && !band.baselineInset && band.top === top && band.bottom === bottom) break;
         points.push(band);
       }
       if (points.length === quads.length / 8) path = alignedTextPath(points, basis.height);
     }
-    textShapes.set(native, { key, path, lines });
+    textShapes.set(native, { key, path, lines, advances });
     return path;
   }
 
@@ -235,7 +372,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
       const native = editorId && !free && (app.pdfDocument?.annotationStorage?.getRawValue?.(editorId) ??
         view?.annotationEditorLayer?.annotationEditorLayer?.getEditorByUID?.(editorId));
       if (native && lines === undefined) lines = pageTextLines(page, record.wrapper, view?.viewport);
-      const normalized = normalizedEditorPath(native, view?.viewport, geometry, lines);
+      const normalized = normalizedEditorPath(native, view?.viewport, geometry, lines, native && advancesFor(view));
       const priority = ownership.get(uuid) ?? (generated.has(uuid) ? (fill.toLowerCase() === "#f69446" ? 1 : 0) : 2);
       const angle = view?.viewport?.rotation;
       const sideways = angle === 90 || angle === 270;
@@ -300,7 +437,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     for (const svg of record.sources) svg.setAttribute("data-obreader-composited", "");
   }
 
-  function selectionPath(layer, wrapper, selection) {
+  function selectionPath(layer, wrapper, selection, view) {
     if (!layer || !selection || selection.isCollapsed) return "";
     const page = wrapper.getBoundingClientRect();
     if (!page.width || !page.height) return "";
@@ -310,6 +447,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
       if (range.intersectsNode(layer)) ranges.push(range);
     }
     if (!ranges.length) return "";
+    const advances = advancesFor(view);
     const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
     const rotation = Number(layer.getAttribute("data-main-rotation"));
     const sideways = rotation === 90 || rotation === 270;
@@ -326,14 +464,24 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         fragment.setEnd(text, end);
         const span = text.parentElement.closest("span");
         const line = span?.getBoundingClientRect();
+        const run = span?.firstChild === text ? runFor(span, advances) : null;
+        const rects = fragment.getClientRects();
+        const exact = run && rects.length === 1 && start >= 0 && end < run.length;
+        const backwards = rotation === 180 || rotation === 270;
+        const first = exact && (backwards ? 1 - run[end] : run[start]);
+        const last = exact && (backwards ? 1 - run[start] : run[end]);
         const inset = baselineInsetFor((sideways ? line?.width : line?.height) ?? 0);
         const dx = sideways ? inset * (rotation === 90 ? -1 : 1) : 0;
         const dy = sideways ? 0 : inset * (rotation === 180 ? -1 : 1);
-        for (const rect of fragment.getClientRects()) {
-          const x0 = Math.max(rect.left, sideways && line?.width ? line.left : -Infinity);
-          const x1 = Math.min(rect.right, sideways && line?.width ? line.right : Infinity);
-          const y0 = Math.max(rect.top, !sideways && line?.height ? line.top : -Infinity);
-          const y1 = Math.min(rect.bottom, !sideways && line?.height ? line.bottom : Infinity);
+        for (const rect of rects) {
+          const x0 = exact && !sideways ? line.left + line.width * first :
+            Math.max(rect.left, sideways && line?.width ? line.left : -Infinity);
+          const x1 = exact && !sideways ? line.left + line.width * last :
+            Math.min(rect.right, sideways && line?.width ? line.right : Infinity);
+          const y0 = exact && sideways ? line.top + line.height * first :
+            Math.max(rect.top, !sideways && line?.height ? line.top : -Infinity);
+          const y1 = exact && sideways ? line.top + line.height * last :
+            Math.min(rect.bottom, !sideways && line?.height ? line.bottom : Infinity);
           const leftEdge = Math.max(page.left, x0 + dx), rightEdge = Math.min(page.right, x1 + dx);
           const topEdge = Math.max(page.top, y0 + dy), bottomEdge = Math.min(page.bottom, y1 + dy);
           if (rightEdge <= leftEdge || bottomEdge <= topEdge) continue;
@@ -382,7 +530,8 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         pages.set(page, record);
       }
       paintHighlights(page, record, app);
-      const path = selectionPath(page.querySelector(".textLayer"), wrapper, selection);
+      const view = app.pdfViewer.getPageView?.(Number(page.dataset.pageNumber) - 1);
+      const path = selectionPath(page.querySelector(".textLayer"), wrapper, selection, view);
       if (path) {
         let shape = record.selection.firstElementChild;
         if (!shape) record.selection.append(shape = node("path"));
