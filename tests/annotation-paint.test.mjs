@@ -145,13 +145,15 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
         documentStart + advanceRect.width * 3 / 4, browserStart, browserEnd];
       const adjusted = { serialize: () => ({ quadPoints: quad(browserStart, 91, browserEnd, 117) }) };
       window.pdfjsLib = { OPS: { beginText: 1, endText: 2, setFont: 3, setTextMatrix: 4, showText: 5 } };
+      const displayList = { lastChunk: true, fnArray: [1, 3, 4, 5, 2], argsArray: [
+        null, ["documentFont", 20], [[1, 0, 0, -1, 0, 0]],
+        [[{ unicode: " ", width: 250 }, { unicode: "W", width: 500 }, { unicode: "i", width: 100 },
+          { unicode: "y", width: 900 }, { unicode: "a", width: 500 }, { unicode: " ", width: 250 }]], null,
+      ] };
       livePage.pdfPage = {
         commonObjs: { has: () => true, get: () => ({ fontMatrix: [0.001] }) },
-        getOperatorList: async () => ({ fnArray: [1, 3, 4, 5, 2], argsArray: [
-          null, ["documentFont", 20], [[1, 0, 0, -1, 0, 0]],
-          [[{ unicode: " ", width: 250 }, { unicode: "W", width: 500 }, { unicode: "i", width: 100 },
-            { unicode: "y", width: 900 }, { unicode: "a", width: 500 }, { unicode: " ", width: 250 }]], null,
-        ] }),
+        _intentStates: new Map([["display", { displayReadyCapability: {}, operatorList: displayList }]]),
+        getOperatorList: () => new Promise(() => {}),
       };
       createMark(20, [0, 0, 0.65, 0.4], "#ff4f5f", 0.4);
       createMark(21, [300 / 440, 114 / 255, 105 / 440, 30 / 255], "#ff4f5f", 0.4);

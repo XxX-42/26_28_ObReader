@@ -219,6 +219,14 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     if (!entry) {
       entry = { runs: null };
       pageAdvances.set(page, entry);
+      // PDF.js already streamed the display list to paint this canvas.
+      // Prefer that completed list; the public API can start a second stream.
+      const display = [...(page._intentStates?.values?.() ?? [])].find(intent =>
+        intent.displayReadyCapability && intent.operatorList?.lastChunk)?.operatorList;
+      if (display) {
+        entry.runs = readGlyphAdvances(page, display, ops);
+        return entry.runs;
+      }
       void page.getOperatorList().then(list => {
         entry.runs = readGlyphAdvances(page, list, ops);
         schedule();
@@ -533,6 +541,11 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     const selection = document.getSelection();
     for (const wrapper of viewer?.querySelectorAll(".page > .canvasWrapper") ?? []) {
       const page = wrapper.parentElement;
+      const pageNumber = Number(page.dataset.pageNumber);
+      const view = app.pdfViewer.getPageView?.(pageNumber - 1);
+      // Fetch advances as soon as the current page renders. A first drag
+      // shouldn't be responsible for warming the PDF worker's operator list.
+      if (pageNumber === app.pdfViewer.currentPageNumber) advancesFor(view);
       let record = pages.get(page);
       if (!record) {
         const svg = kind => node("svg", { viewBox: "0 0 1 1", preserveAspectRatio: "none", "aria-hidden": true,
@@ -542,7 +555,6 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         pages.set(page, record);
       }
       paintHighlights(page, record, app);
-      const view = app.pdfViewer.getPageView?.(Number(page.dataset.pageNumber) - 1);
       const path = selectionPath(page.querySelector(".textLayer"), wrapper, selection, view);
       if (path) {
         let shape = record.selection.firstElementChild;
