@@ -124,6 +124,7 @@ for (const file of [
   path.join(vendor, "build"),
   path.join(vendor, "web"),
   path.join(adapters, "obsidian-bridge.js"),
+  path.join(adapters, "annotation-paint.js"),
   path.join(adapters, "bridge.css"),
   path.join(adapters, "vocabulary", "runtime-entry.js"),
   ...inputRuntimeFiles.map((file) => path.join(adapters, file)),
@@ -315,7 +316,8 @@ const inputRuntimeSource = (await Promise.all(
 for (const input of runtimeInputs) {
   let data = input.bytes || await readFile(input.absolute);
   if (input.path === "web/obsidian-bridge.js") {
-    data = Buffer.from(`${inputRuntimeSource}\n${data.toString("utf8")}`);
+    const paint = await readFile(path.join(adapters, "annotation-paint.js"), "utf8");
+    data = Buffer.from(`${inputRuntimeSource}\n${paint}\n${data.toString("utf8")}`);
   }
   const compressed = gzipSync(data, { level: 9, mtime: 0 });
   // Normalize the RFC 1952 timestamp and OS fields across Node/platform builds.

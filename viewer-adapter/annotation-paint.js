@@ -1,0 +1,393 @@
+// Paint-only adapter for the bundled PDF.js selection and highlight layers.
+function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId }) {
+  const ns = "http://www.w3.org/2000/svg";
+  const node = (tag, attrs = {}) => {
+    const element = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value);
+    return element;
+  };
+  const rotations = {
+    90: "matrix(0 1 -1 0 1 0)",
+    180: "matrix(-1 0 0 -1 1 1)",
+    270: "matrix(0 -1 1 0 0 1)",
+  };
+  const pages = new Map();
+  const ownership = new Map();
+  const generated = new Set();
+  const textShapes = new WeakMap();
+  const textLines = new WeakMap();
+  let observedViewer, activeDocument, checkedLegacyLimit = 0, serial = 0, frame = 0;
+
+  function resetOwnership() {
+    const id = getDocumentId();
+    if (id === activeDocument) return;
+    activeDocument = id;
+    ownership.clear();
+    generated.clear();
+    checkedLegacyLimit = 0;
+  }
+
+  function remember(rows) {
+    resetOwnership();
+    let mayHaveLegacy = false;
+    for (const row of rows) {
+      if (!row || typeof row.uuid !== "string") continue;
+      const editor = row.payload?.editor ?? row.serialized ?? row.editor;
+      const origin = row.origin ?? editor?.origin ?? row.provenance;
+      if (row.deleted) ownership.delete(row.uuid);
+      else if (origin === "ai" || origin === "generated" || editor?.generatedBy === "montaigne-skill-annotations") {
+        ownership.set(row.uuid, (row.level ?? editor?.level) === "focus" ? 1 : 0);
+      } else if (origin === "manual" || origin === "embedded") {
+        ownership.set(row.uuid, 2);
+      } else if (row.kind === "Highlight" && /^[a-f0-9-]{14}5[a-f0-9]{3}-a[a-f0-9]{3}-[a-f0-9]{12}$/i.test(row.uuid)) {
+        mayHaveLegacy = true;
+      }
+    }
+    // Previously generated Skill batches have deterministic UUIDs. Match
+    // their namespace exactly; external/native origin or color alone is ambiguous.
+    const id = activeDocument;
+    const limit = Math.min(10000, Math.max(512, rows.length * 2));
+    if (id && mayHaveLegacy && limit > checkedLegacyLimit && globalThis.crypto?.subtle) {
+      const from = checkedLegacyLimit;
+      checkedLegacyLimit = limit;
+      const encoder = new TextEncoder();
+      void (async () => {
+        for (let offset = from; offset < limit; offset += 128) {
+          const digests = await Promise.all(Array.from({ length: Math.min(128, limit - offset) }, (_, index) =>
+            crypto.subtle.digest("SHA-256", encoder.encode(id + "|skill-number-arrow|highlight:" + (offset + index)))));
+          if (id !== activeDocument) return;
+          for (const bytes of digests) {
+            const h = [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, "0")).join("");
+            generated.add(h.slice(0, 8) + "-" + h.slice(8, 12) + "-5" + h.slice(13, 16) +
+              "-a" + h.slice(17, 20) + "-" + h.slice(20, 32));
+          }
+        }
+        schedule();
+      })().catch(() => {});
+    }
+    schedule();
+  }
+
+  function removeHighlights(record) {
+    record.highlights.remove();
+    for (const source of record.sources) source.removeAttribute("data-obreader-composited");
+    record.sources = [];
+    record.signature = "";
+  }
+
+  function alignedTextPath(boxes) {
+    const rows = [];
+    for (const box of boxes.sort((a, b) => a.middle - b.middle)) {
+      let row = rows.at(-1);
+      if (!row || box.middle - row.middle > Math.max(box.height, row.firstHeight) * 0.36) {
+        rows.push(row = { middle: box.middle, firstHeight: box.height, tight: box, boxes: [] });
+      }
+      row.boxes.push(box);
+      if (box.height < row.tight.height) row.tight = box;
+    }
+    const result = [];
+    for (const [i, row] of rows.entries()) {
+      const { top, bottom, height } = row.tight;
+      const previous = rows[i - 1], next = rows[i + 1];
+      const y0 = previous && previous.tight.bottom > top ? Math.max(top, (previous.middle + row.middle) / 2) : top;
+      const y1 = next && next.tight.top < bottom ? Math.min(bottom, (next.middle + row.middle) / 2) : bottom;
+      if (y1 <= y0) continue;
+      let left, right;
+      const add = () => result.push(rectPath(left, y0, right, y1));
+      for (const box of row.boxes.sort((a, b) => a.left - b.left)) {
+        // Close the space between adjacent font runs of this annotation only.
+        // Separate annotations never gain new painted space between them.
+        if (right != null && box.left <= right + height * 0.30) {
+          right = Math.max(right, box.right);
+        } else {
+          if (right != null) add();
+          ({ left, right } = box);
+        }
+      }
+      if (right != null) add();
+    }
+    return result.join("");
+  }
+
+  function rectPath(left, top, right, bottom) {
+    return `M${left} ${top}H${right}V${bottom}H${left}Z`;
+  }
+
+  function pageTextLines(page, wrapper, viewport) {
+    const layer = page.querySelector(".textLayer");
+    if (!layer?.firstElementChild || !viewport) return null;
+    const bounds = wrapper.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return null;
+    const key = `${viewport.rotation}|${bounds.width}|${bounds.height}|${layer.childElementCount}`;
+    const cached = textLines.get(layer);
+    if (cached?.key === key) return cached;
+    const boxes = [];
+    const basis = viewport.clone({ scale: 1, rotation: 0 });
+    for (const span of layer.querySelectorAll("span")) {
+      if (!span.style.getPropertyValue("--font-height") || !span.textContent.trim()) continue;
+      const r = span.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      let x0 = (r.left - bounds.left) / bounds.width, x1 = (r.right - bounds.left) / bounds.width;
+      let y0 = (r.top - bounds.top) / bounds.height, y1 = (r.bottom - bounds.top) / bounds.height;
+      switch (viewport.rotation) {
+        case 90: [x0, y0, x1, y1] = [y0, 1 - x1, y1, 1 - x0]; break;
+        case 180: [x0, y0, x1, y1] = [1 - x1, 1 - y1, 1 - x0, 1 - y0]; break;
+        case 270: [x0, y0, x1, y1] = [1 - y1, x0, 1 - y0, x1]; break;
+      }
+      const left = x0 * basis.width, right = x1 * basis.width, top = y0 * basis.height, bottom = y1 * basis.height;
+      boxes.push({ left, right, top, bottom, middle: (top + bottom) / 2 });
+    }
+    boxes.sort((a, b) => a.middle - b.middle);
+    const lines = { key, boxes };
+    textLines.set(layer, lines);
+    return lines;
+  }
+
+  function fitTextBand(left, right, top, bottom, lines) {
+    const center = (top + bottom) / 2;
+    let best, distance = (bottom - top) * 0.36;
+    for (const line of lines ?? []) {
+      if (line.middle > center + distance) break;
+      if (line.right <= left || line.left >= right) continue;
+      const delta = Math.abs(line.middle - center);
+      if (delta < distance) {
+        best = line;
+        distance = delta;
+      }
+    }
+    if (best) {
+      top = Math.max(top, best.top);
+      bottom = Math.min(bottom, best.bottom);
+    }
+    return { left, right, top, bottom, height: bottom - top, middle: (top + bottom) / 2 };
+  }
+
+  function normalizedEditorPath(native, viewport, original, lines) {
+    if (!native?.serialize || !viewport?.clone) return "";
+    const basis = viewport.clone({ scale: 1, rotation: 0 });
+    const key = original + "|" + basis.transform.join(",");
+    const cached = textShapes.get(native);
+    if (cached?.key === key && cached.lines === lines) return cached.path;
+    const quads = native.serialize()?.quadPoints;
+    let path = "";
+    if (quads?.length >= 8 && quads.length % 8 === 0) {
+      const points = [];
+      for (let i = 0; i < quads.length; i += 8) {
+        const corners = [];
+        for (let j = i; j < i + 8; j += 2) corners.push(basis.convertToViewportPoint(quads[j], quads[j + 1]));
+        const xs = corners.map(([x]) => x), ys = corners.map(([, y]) => y);
+        const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
+        // Retain the native outline for skewed, non-rectangular or invalid quads.
+        if (!(right > left && bottom > top) || !corners.every(([x, y]) =>
+          (x === left || x === right) && (y === top || y === bottom))) break;
+        const band = fitTextBand(left, right, top, bottom, lines?.boxes);
+        if (band.height <= 0) break;
+        if (quads.length === 8 && band.top === top && band.bottom === bottom) break;
+        points.push(band);
+      }
+      if (points.length === quads.length / 8) path = alignedTextPath(points);
+    }
+    textShapes.set(native, { key, path, lines });
+    return path;
+  }
+
+  function paintHighlights(page, record, app) {
+    const view = app.pdfViewer.getPageView?.(Number(page.dataset.pageNumber) - 1);
+    let lines;
+    const byPath = new Map();
+    for (const editor of page.querySelectorAll(".highlightEditor")) {
+      const style = editor.querySelector(".internal")?.style.clipPath;
+      const id = style?.match(/#clip_(path_\d+)/)?.[1];
+      if (id) byPath.set(id, editor.id);
+    }
+    const shapes = [];
+    for (const svg of record.wrapper.querySelectorAll(":scope > svg.highlight")) {
+      const path = svg.querySelector(":scope > defs > path");
+      const geometry = path?.getAttribute("d");
+      if (!geometry || svg.classList.contains("hidden") || getComputedStyle(svg).display === "none" ||
+          getComputedStyle(svg).visibility === "hidden") continue;
+      const position = ["left", "top", "width", "height"].map(key => {
+        const value = svg.style[key];
+        return value.endsWith("%") ? parseFloat(value) / 100 : NaN;
+      });
+      const box = svg.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number);
+      if (!position.every(Number.isFinite) || box?.length !== 4 || !box.every(Number.isFinite) ||
+          position[2] <= 0 || position[3] <= 0 || box[2] <= 0 || box[3] <= 0) continue;
+      const fill = svg.getAttribute("fill") ?? getComputedStyle(svg).fill;
+      const alpha = Number(svg.getAttribute("fill-opacity") ?? 1);
+      if (!Number.isFinite(alpha) || alpha <= 0 || fill === "none") continue;
+      const editorId = byPath.get(path.id);
+      const uuid = editorId && getAnnotationId(editorId);
+      const free = svg.classList.contains("free");
+      const native = editorId && !free && (app.pdfDocument?.annotationStorage?.getRawValue?.(editorId) ??
+        view?.annotationEditorLayer?.annotationEditorLayer?.getEditorByUID?.(editorId));
+      if (native && lines === undefined) lines = pageTextLines(page, record.wrapper, view?.viewport);
+      const normalized = normalizedEditorPath(native, view?.viewport, geometry, lines);
+      const priority = ownership.get(uuid) ?? (generated.has(uuid) ? (fill.toLowerCase() === "#f69446" ? 1 : 0) : 2);
+      const angle = view?.viewport?.rotation;
+      const sideways = angle === 90 || angle === 270;
+      shapes.push({ svg, geometry: normalized || geometry, position, box, fill, alpha, priority, free,
+        rotation: normalized ? angle : svg.getAttribute("data-main-rotation"),
+        pageSize: normalized ? [(sideways ? view.viewport.height : view.viewport.width) / view.viewport.scale,
+          (sideways ? view.viewport.width : view.viewport.height) / view.viewport.scale] : null });
+    }
+    const signature = JSON.stringify(shapes.map(({ svg, ...shape }) => shape));
+    if (signature === record.signature && shapes.length === record.sources.length &&
+        shapes.every((shape, i) => record.sources[i] === shape.svg)) return;
+    removeHighlights(record);
+    if (shapes.length < 2 && !shapes[0]?.pageSize) return;
+    record.signature = signature;
+
+    const defs = node("defs");
+    const groups = new Map();
+    for (const [index, s] of shapes.entries()) {
+      const [x, y, width, height] = s.position;
+      const [vx, vy, vw, vh] = s.box;
+      const rotation = rotations[s.rotation] ?? "";
+      const transform = s.pageSize ? `${rotation} scale(${1 / s.pageSize[0]} ${1 / s.pageSize[1]})` :
+        `translate(${x} ${y}) scale(${width / vw} ${height / vh}) translate(${-vx} ${-vy}) ${rotation}`;
+      const id = record.prefix + "shape-" + index;
+      const rule = s.free || s.pageSize ? "nonzero" : "evenodd";
+      defs.append(node("path", { id, d: s.geometry, transform,
+        "fill-rule": rule, "clip-rule": rule }));
+      const key = JSON.stringify([s.priority, s.fill, s.alpha]);
+      let group = groups.get(key);
+      if (!group) groups.set(key, group = { ids: [], fill: s.fill, alpha: s.alpha, priority: s.priority });
+      group.ids.push(id);
+      group.last = index;
+    }
+    const layers = [...groups.values()].sort((a, b) => a.priority - b.priority || a.last - b.last);
+    // Each clip path is the union of its child silhouettes. The opaque fill
+    // receives its original alpha once, even for contained or overlapping paths.
+    for (const [i, group] of layers.entries()) {
+      const clipId = record.prefix + "union-" + i;
+      const clip = node("clipPath", { id: clipId, clipPathUnits: "userSpaceOnUse" });
+      for (const id of group.ids) clip.append(node("use", { href: "#" + id }));
+      defs.append(clip);
+    }
+    const painted = layers.map((layer, i) => {
+      const fill = node("rect", { width: 1, height: 1, fill: layer.fill,
+        opacity: layer.alpha, "clip-path": `url(#${record.prefix}union-${i})` });
+      if (i === layers.length - 1) return fill;
+      const maskId = record.prefix + "cover-" + i;
+      const mask = node("mask", { id: maskId, x: 0, y: 0, width: 1, height: 1,
+        maskUnits: "userSpaceOnUse", "mask-type": "luminance" });
+      mask.append(node("rect", { width: 1, height: 1, fill: "white" }));
+      for (let j = i + 1; j < layers.length; j++) {
+        mask.append(node("rect", { width: 1, height: 1, fill: "black",
+          "clip-path": `url(#${record.prefix}union-${j})` }));
+      }
+      defs.append(mask);
+      fill.setAttribute("mask", `url(#${maskId})`);
+      return fill;
+    });
+    record.highlights.replaceChildren(defs, ...painted);
+    record.wrapper.insertBefore(record.highlights, shapes[0].svg);
+    record.sources = shapes.map(shape => shape.svg);
+    for (const svg of record.sources) svg.setAttribute("data-obreader-composited", "");
+  }
+
+  function selectionPath(layer, wrapper, selection) {
+    if (!layer || !selection || selection.isCollapsed) return "";
+    const page = wrapper.getBoundingClientRect();
+    if (!page.width || !page.height) return "";
+    const ranges = [];
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const range = selection.getRangeAt(i);
+      if (range.intersectsNode(layer)) ranges.push(range);
+    }
+    if (!ranges.length) return "";
+    const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
+    const rotated = ["90", "270"].includes(layer.getAttribute("data-main-rotation"));
+    const result = [];
+    for (let text; (text = walker.nextNode());) {
+      if (!text.length || text.parentElement.closest('[role="img"]')) continue;
+      for (const range of ranges) {
+        if (!range.intersectsNode(text)) continue;
+        const start = range.startContainer === text ? range.startOffset : 0;
+        const end = range.endContainer === text ? range.endOffset : text.length;
+        if (start >= end) continue;
+        const fragment = document.createRange();
+        fragment.setStart(text, start);
+        fragment.setEnd(text, end);
+        const span = text.parentElement.closest("span");
+        const line = span?.getBoundingClientRect();
+        for (const rect of fragment.getClientRects()) {
+          const x0 = Math.max(page.left, rect.left, rotated && line?.width ? line.left : -Infinity);
+          const x1 = Math.min(page.right, rect.right, rotated && line?.width ? line.right : Infinity);
+          const y0 = Math.max(page.top, rect.top, !rotated && line?.height ? line.top : -Infinity);
+          const y1 = Math.min(page.bottom, rect.bottom, !rotated && line?.height ? line.bottom : Infinity);
+          if (x1 <= x0 || y1 <= y0) continue;
+          const norm = (value, origin, size) => ((value - origin) / size).toFixed(7);
+          const left = norm(x0, page.left, page.width), right = norm(x1, page.left, page.width);
+          const top = norm(y0, page.top, page.height), bottom = norm(y1, page.top, page.height);
+          result.push(`M${left} ${top}H${right}V${bottom}H${left}Z`);
+        }
+      }
+    }
+    // All rectangles have the same winding. A single nonzero fill composes
+    // their union without painting alpha again at the intersections.
+    return result.join("");
+  }
+
+  function removePage(page, record) {
+    removeHighlights(record);
+    record.selection.remove();
+    page.removeAttribute("data-obreader-selection-painted");
+    pages.delete(page);
+  }
+
+  function render() {
+    frame = 0;
+    resetOwnership();
+    const app = getApp();
+    const viewer = app?.pdfViewer?.viewer;
+    if (viewer !== observedViewer) {
+      observer.disconnect();
+      observedViewer = viewer;
+      if (viewer) observer.observe(viewer, { subtree: true, childList: true, attributes: true,
+        attributeFilter: ["class", "style", "hidden", "d", "fill", "fill-opacity", "viewBox", "data-main-rotation"] });
+    }
+    for (const [page, record] of pages) {
+      if (!viewer?.contains(page) || page.querySelector(".canvasWrapper") !== record.wrapper) removePage(page, record);
+    }
+    const selection = document.getSelection();
+    for (const wrapper of viewer?.querySelectorAll(".page > .canvasWrapper") ?? []) {
+      const page = wrapper.parentElement;
+      let record = pages.get(page);
+      if (!record) {
+        const svg = kind => node("svg", { viewBox: "0 0 1 1", preserveAspectRatio: "none", "aria-hidden": true,
+          "data-obreader-paint": kind });
+        record = { wrapper, highlights: svg("highlights"), selection: svg("selection"), sources: [],
+          signature: "", prefix: "obreader-paint-" + ++serial + "-" };
+        pages.set(page, record);
+      }
+      paintHighlights(page, record, app);
+      const path = selectionPath(page.querySelector(".textLayer"), wrapper, selection);
+      if (path) {
+        let shape = record.selection.firstElementChild;
+        if (!shape) record.selection.append(shape = node("path"));
+        if (shape.getAttribute("d") !== path) shape.setAttribute("d", path);
+        if (!record.selection.isConnected) wrapper.append(record.selection);
+        page.setAttribute("data-obreader-selection-painted", "");
+      } else if (record.selection.isConnected) {
+        record.selection.remove();
+        page.removeAttribute("data-obreader-selection-painted");
+      }
+    }
+    observer.takeRecords();
+  }
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(render);
+  }
+  const observer = new MutationObserver(schedule);
+  document.addEventListener("selectionchange", schedule);
+  window.addEventListener("resize", schedule);
+  return { remember, schedule, dispose() {
+    if (frame) cancelAnimationFrame(frame);
+    observer.disconnect();
+    document.removeEventListener("selectionchange", schedule);
+    window.removeEventListener("resize", schedule);
+    for (const [page, record] of pages) removePage(page, record);
+  } };
+}

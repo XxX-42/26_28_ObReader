@@ -930,3 +930,40 @@ body {
 }
 .pdfReaderVocabularyMorphologyParts { overflow-wrap: anywhere; line-height: 1.6; }
 .pdfReaderVocabularyMorphologyNote { font-size: .8em; color: inherit; opacity: .78; }
+
+/* The native editor remains the hit target and retains its original clip path. */
+.canvasWrapper > svg[data-obreader-composited] > use {
+  visibility: hidden;
+}
+
+.canvasWrapper > svg[data-obreader-paint] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.canvasWrapper > svg[data-obreader-paint="highlights"] {
+  mix-blend-mode: multiply;
+}
+
+.canvasWrapper > svg[data-obreader-paint="selection"] {
+  fill: rgb(0 0 255 / 0.25);
+  fill: color-mix(in srgb, AccentColor, transparent 75%);
+}
+
+.page[data-obreader-selection-painted] .textLayer ::selection {
+  background-color: transparent;
+}
+
+@media (forced-colors: active) {
+  .canvasWrapper > svg[data-obreader-paint="highlights"] {
+    mix-blend-mode: difference;
+  }
+
+  .canvasWrapper > svg[data-obreader-paint="selection"] {
+    fill: Highlight;
+    mix-blend-mode: difference;
+  }
+}

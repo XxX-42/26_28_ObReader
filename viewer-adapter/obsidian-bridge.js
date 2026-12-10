@@ -4936,6 +4936,7 @@
       guards.set(guard.uuid, guard);
     }
     state.externalAnnotationRows = merged;
+    state.annotationPaint?.remember(value?.annotations ?? []);
     state.externalDeletionGuards = guards;
     state.externalAnnotationRefs = new Set(
       externalAnnotationMaskRows().filter((row) => row.embeddedRef).map((row) => row.embeddedRef),
@@ -11393,6 +11394,7 @@
 
   function installAppHooks(app) {
     state.app = app;
+    state.annotationPaint?.schedule();
 
     // Retain PDF.js's loader for documents explicitly supplied by Obsidian,
     // but prevent the Viewer file picker/drop path from changing the document
@@ -11779,6 +11781,7 @@
   }
 
   function dispose() {
+    state.annotationPaint?.dispose();
     runtimeLogClose();
     if (state.disposed) {
       return;
@@ -11876,6 +11879,11 @@
   }
 
   window.addEventListener("message", onHostMessage);
+  state.annotationPaint = installObReaderAnnotationPaint({
+    getApp: () => state.app,
+    getDocumentId: () => state.activeDocumentId,
+    getAnnotationId: id => state.annotationUuidByRuntimeId.get(id),
+  });
   window.addEventListener("keydown", onReadOnlyHotkey, true);
   window.addEventListener("beforeunload", onViewerBeforeUnload, true);
   window.addEventListener("pdf-reader-toggle-lingq", toggleVocabularyFromToolWheel);

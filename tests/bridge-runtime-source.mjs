@@ -77,5 +77,8 @@ export async function readBridgeRuntimeSource(bridgePath = path.join(
   });
   if (vocabularyRuntime.outputFiles.length !== 1) throw new Error("Expected one vocabulary runtime bundle");
   const bridgeSource = await readRepoSource(normalizeRepoPath(bridgePath));
-  return `${moduleSources.join("\n")}\n${vocabularyRuntime.outputFiles[0].text}\n${bridgeSource}`;
+  const paintSource = bridgeSource.includes("installObReaderAnnotationPaint(")
+    ? await readRepoSource("viewer-adapter/annotation-paint.js")
+    : "";
+  return `${moduleSources.join("\n")}\n${vocabularyRuntime.outputFiles[0].text}\n${paintSource}\n${bridgeSource}`;
 }
