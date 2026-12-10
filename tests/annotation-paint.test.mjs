@@ -140,6 +140,8 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
         livePage.viewport = { ...livePage.viewport, width: 510, height: 880, scale: 2, rotation: 90 };
         pg.style.width = "255px";
         pg.style.height = "440px";
+        const text = pg.querySelector('span[style*="--font-height"]');
+        Object.assign(text.style, { left: "117px", top: "285px", width: "18px", height: "130px" });
         pg.querySelector("svg.highlight").setAttribute("data-main-rotation", "90");
       };
     });
@@ -152,12 +154,16 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
     assert.deepEqual(rgb(65, 37), [255, 255, 255, 255], "excess height of a duplicate quad is trimmed");
     assert.deepEqual(rgb(65, 65), red, "the following saved line remains visible");
     assert.deepEqual(rgb(350, 137), red, "a disjoint single-quad phrase is painted");
-    assert.deepEqual(rgb(350, 127), [255, 255, 255, 255], "the single-quad highlight starts at the text band");
+    assert.deepEqual(rgb(350, 131), [255, 255, 255, 255], "the highlight starts below the top of the text box");
+    assert.deepEqual(rgb(350, 149), red, "the full height moves toward the baseline");
+    assert.deepEqual(rgb(350, 152), [255, 255, 255, 255], "the shift does not extend the highlight");
     assert.deepEqual(rgb(280, 137), [255, 255, 255, 255], "disjoint phrases stay separate");
     await page.evaluate(() => rotateMark());
     await page.waitForFunction(() => document.querySelector("[data-obreader-paint=highlights] path")?.getAttribute("transform")?.startsWith("matrix(0 1"));
     rgb = await capture();
     assert.deepEqual(rgb(227, 75), red, "the same mark survives rotation and zoom");
+    assert.deepEqual(rgb(125, 330), red, "the baseline offset rotates with the text line");
+    assert.deepEqual(rgb(144, 330), [255, 255, 255, 255], "rotation preserves the shifted edge");
     assert.deepEqual(rgb(270, 55), [255, 255, 255, 255], "rotation does not fill the old coordinates");
     await page.evaluate(() => alignedPaint.dispose());
   } finally {

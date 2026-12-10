@@ -75,7 +75,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     record.signature = "";
   }
 
-  function alignedTextPath(boxes) {
+  function alignedTextPath(boxes, pageHeight) {
     const rows = [];
     for (const box of boxes.sort((a, b) => a.middle - b.middle)) {
       let row = rows.at(-1);
@@ -85,16 +85,22 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
       row.boxes.push(box);
       if (box.height < row.tight.height) row.tight = box;
     }
-    const result = [];
-    for (const [i, row] of rows.entries()) {
+    const bands = rows.map(row => {
       const { top, bottom, height } = row.tight;
-      const previous = rows[i - 1], next = rows[i + 1];
-      const y0 = previous && previous.tight.bottom > top ? Math.max(top, (previous.middle + row.middle) / 2) : top;
-      const y1 = next && next.tight.top < bottom ? Math.min(bottom, (next.middle + row.middle) / 2) : bottom;
+      const inset = row.tight.baselineInset || row.boxes.find(box => box.baselineInset)?.baselineInset || 0;
+      const shift = Math.max(0, Math.min(inset, pageHeight - bottom));
+      return { top: top + shift, bottom: bottom + shift, middle: row.middle + shift, height, boxes: row.boxes };
+    });
+    const result = [];
+    for (const [i, band] of bands.entries()) {
+      const { top, bottom, middle, height } = band;
+      const previous = bands[i - 1], next = bands[i + 1];
+      const y0 = previous && previous.bottom > top ? Math.max(top, (previous.middle + middle) / 2) : top;
+      const y1 = next && next.top < bottom ? Math.min(bottom, (next.middle + middle) / 2) : bottom;
       if (y1 <= y0) continue;
       let left, right;
       const add = () => result.push(rectPath(left, y0, right, y1));
-      for (const box of row.boxes.sort((a, b) => a.left - b.left)) {
+      for (const box of band.boxes.sort((a, b) => a.left - b.left)) {
         // Close the space between adjacent font runs of this annotation only.
         // Separate annotations never gain new painted space between them.
         if (right != null && box.left <= right + height * 0.30) {
@@ -159,7 +165,10 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
       top = Math.max(top, best.top);
       bottom = Math.min(bottom, best.bottom);
     }
-    return { left, right, top, bottom, height: bottom - top, middle: (top + bottom) / 2 };
+    // The TextLayer line box is centered above the visible ink. Calibrate
+    // the paint towards the baseline in page units, keeping its height.
+    const baselineInset = best ? (best.bottom - best.top) / 6 : 0;
+    return { left, right, top, bottom, height: bottom - top, middle: (top + bottom) / 2, baselineInset };
   }
 
   function normalizedEditorPath(native, viewport, original, lines) {
@@ -182,10 +191,10 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
           (x === left || x === right) && (y === top || y === bottom))) break;
         const band = fitTextBand(left, right, top, bottom, lines?.boxes);
         if (band.height <= 0) break;
-        if (quads.length === 8 && band.top === top && band.bottom === bottom) break;
+        if (quads.length === 8 && !band.baselineInset && band.top === top && band.bottom === bottom) break;
         points.push(band);
       }
-      if (points.length === quads.length / 8) path = alignedTextPath(points);
+      if (points.length === quads.length / 8) path = alignedTextPath(points, basis.height);
     }
     textShapes.set(native, { key, path, lines });
     return path;
