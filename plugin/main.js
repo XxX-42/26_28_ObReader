@@ -1755,8 +1755,47 @@ class PdfReaderView extends EditableFileView {
     );
   }
 
+  bindViewerHostHotkeys(iframe) {
+    const frameDocument = iframe.contentDocument;
+    if (!frameDocument?.defaultView) return;
+    this.hostHotkeyDocuments ??= new WeakSet();
+    if (this.hostHotkeyDocuments.has(frameDocument)) return;
+    this.hostHotkeyDocuments.add(frameDocument);
+
+    // The frame is a separate browsing context, so its key events do not
+    // reach Obsidian's keymap. Leave editing and PDF-local commands in place.
+    const localKeys = new Set(["a", "c", "f", "g", "s", "v", "x", "y", "z", "0", "=", "+", "-", "arrowup", "arrowdown"]);
+    const localShiftKeys = new Set(["g", "z", "0", "=", "+", "-", "arrowup", "arrowdown"]);
+    const modifierKeys = new Set(["Control", "Meta", "Alt", "Shift"]);
+    const forward = event => {
+      if (this.iframe !== iframe || !event.isTrusted || event.defaultPrevented || event.isComposing ||
+          event.getModifierState("AltGraph")) return;
+      const mod = event.ctrlKey || event.metaKey;
+      if (event.type === "keyup") {
+        if (!modifierKeys.has(event.key)) return;
+      } else {
+        if (modifierKeys.has(event.key) || !(mod || event.altKey || /^F(?:[1-9]|1[0-2])$/.test(event.key))) return;
+        if (mod && !event.altKey && (event.shiftKey ? localShiftKeys : localKeys).has(event.key.toLowerCase())) return;
+      }
+      const owner = iframe.ownerDocument.defaultView;
+      if (!owner) return;
+      const forwarded = new owner.KeyboardEvent(event.type, {
+        key: event.key, code: event.code, location: event.location, repeat: event.repeat,
+        ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, shiftKey: event.shiftKey,
+        bubbles: true, cancelable: true,
+      });
+      if (!iframe.dispatchEvent(forwarded) && event.type === "keydown") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    frameDocument.defaultView.addEventListener("keydown", forward, true);
+    frameDocument.defaultView.addEventListener("keyup", forward, true);
+  }
+
   onIframeLoad(iframe) {
     if (this.iframe !== iframe) return;
+    this.bindViewerHostHotkeys(iframe);
     this.iframeLoadCount += 1;
     // Obsidian can adopt the iframe after its synchronous move method returns.
     // In that window, contentEl may still belong to the former document, while
