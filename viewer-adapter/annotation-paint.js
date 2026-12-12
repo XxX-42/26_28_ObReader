@@ -1,5 +1,7 @@
 // Paint-only adapter for the bundled PDF.js selection and highlight layers.
-function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId }) {
+function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId,
+  isMac = /^Mac/i.test(navigator.userAgentData?.platform || navigator.platform)
+}) {
   const ns = "http://www.w3.org/2000/svg";
   const node = (tag, attrs = {}) => {
     const element = document.createElementNS(ns, tag);
@@ -17,6 +19,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
   const textShapes = new WeakMap();
   const textLines = new WeakMap();
   const pageAdvances = new WeakMap();
+  let inkContext;
   let observedViewer, activeDocument, checkedLegacyLimit = 0, serial = 0, frame = 0;
 
   function resetOwnership() {
@@ -88,8 +91,8 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     }
     const bands = rows.map(row => {
       const { top, bottom, height } = row.tight;
-      const inset = row.tight.baselineInset || row.boxes.find(box => box.baselineInset)?.baselineInset || 0;
-      const shift = Math.max(0, Math.min(inset, pageHeight - bottom));
+      const inset = row.tight.baselineInset ?? row.boxes.find(box => box.baselineInset != null)?.baselineInset ?? 0;
+      const shift = Math.max(-top, Math.min(inset, pageHeight - bottom));
       return { top: top + shift, bottom: bottom + shift, middle: row.middle + shift, height, boxes: row.boxes };
     });
     const result = [];
@@ -309,7 +312,64 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
     return result;
   }
 
-  function fitTextBand(left, right, top, bottom, lines, advances) {
+  function findInkCenter(line, canvas, basis) {
+    if (!canvas?.width || !canvas.height) return null;
+    if (line.inkCanvas === canvas) return line.inkCenter;
+    line.inkCanvas = canvas;
+    line.inkCenter = null;
+    const lineHeight = line.bottom - line.top;
+    if (lineHeight <= 0 || line.right - line.left < lineHeight * 0.6) return null;
+    const top = Math.max(0, line.top - lineHeight * 0.26);
+    const bottom = Math.min(basis.height, line.bottom + lineHeight * 0.26);
+    const width = Math.min(192, Math.max(24, Math.ceil((line.right - line.left) * 2)));
+    const height = Math.min(72, Math.max(24, Math.ceil((bottom - top) * 2)));
+    const sx = width / (line.right - line.left), sy = height / (bottom - top);
+    inkContext ||= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    if (!inkContext) return null;
+    const ctx = inkContext;
+    ctx.canvas.width = width;
+    ctx.canvas.height = height;
+    const { width: w, height: h } = basis;
+    try {
+      ctx.setTransform(sx, 0, 0, sy, -line.left * sx, -top * sy);
+      switch (line.rotation) {
+        case 90: ctx.transform(0, -h, w, 0, 0, h); break;
+        case 180: ctx.transform(-w, 0, 0, -h, w, h); break;
+        case 270: ctx.transform(0, h, -w, 0, w, 0); break;
+        default: ctx.scale(w, h);
+      }
+      // The PDF canvas contains the text before the separate DrawLayer paints
+      // its highlights. A small offscreen strip avoids a full-page readback.
+      ctx.drawImage(canvas, 0, 0, 1, 1);
+      const { data } = ctx.getImageData(0, 0, width, height);
+      const darkByRow = new Uint16Array(height);
+      let light = 0, dark = 0;
+      for (let at = 0; at < data.length; at += 4) {
+        const luma = (data[at] + 2 * data[at + 1] + data[at + 2]) / 4;
+        if (data[at + 3] < 128 || luma >= 215) light++;
+        else if (luma < 145) { dark++; darkByRow[Math.floor(at / (width * 4))]++; }
+      }
+      // Texture or dark backgrounds don't provide a reliable text band.
+      if (light < width * height * 0.58 || dark < width * height * 0.015) return null;
+      const threshold = Math.max(2, Math.max(...darkByRow) * 0.13);
+      const minY = Math.max(0, Math.floor((line.top - top - lineHeight * 0.12) * sy));
+      const maxY = Math.min(height, Math.ceil((line.bottom - top + lineHeight * 0.12) * sy));
+      let first = -1, last = -1;
+      for (let y = minY; y < maxY; y++) {
+        if (darkByRow[y] < threshold) continue;
+        if (first < 0) first = y;
+        last = y;
+      }
+      const inkHeight = (last - first + 1) / sy;
+      if (first < 0 || inkHeight < lineHeight * 0.23 || inkHeight > lineHeight * 1.05) return null;
+      line.inkCenter = top + (first + last + 1) / (2 * sy);
+      return line.inkCenter;
+    } catch {
+      return null;
+    }
+  }
+
+  function fitTextBand(left, right, top, bottom, lines, advances, canvas, basis) {
     const center = (top + bottom) / 2;
     let best, distance = (bottom - top) * 0.36;
     for (const line of lines ?? []) {
@@ -328,16 +388,20 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
       top = Math.max(top, best.top);
       bottom = Math.min(bottom, best.bottom);
     }
-    const baselineInset = best ? baselineInsetFor(best.bottom - best.top) : 0;
-    return { left, right, top, bottom, height: bottom - top, middle: (top + bottom) / 2, baselineInset };
+    const middle = (top + bottom) / 2;
+    const inkCenter = best && canvas ? findInkCenter(best, canvas, basis) : null;
+    const lineHeight = best ? best.bottom - best.top : 0;
+    const baselineInset = inkCenter != null && Math.abs(inkCenter - middle) <= lineHeight * 0.5
+      ? inkCenter - middle : best ? baselineInsetFor(lineHeight) : undefined;
+    return { left, right, top, bottom, height: bottom - top, middle, baselineInset };
   }
 
-  function normalizedEditorPath(native, viewport, original, lines, advances) {
+  function normalizedEditorPath(native, viewport, original, lines, advances, canvas) {
     if (!native?.serialize || !viewport?.clone) return "";
     const basis = viewport.clone({ scale: 1, rotation: 0 });
     const key = original + "|" + basis.transform.join(",");
     const cached = textShapes.get(native);
-    if (cached?.key === key && cached.lines === lines && cached.advances === advances) return cached.path;
+    if (cached?.key === key && cached.lines === lines && cached.advances === advances && cached.canvas === canvas) return cached.path;
     const quads = native.serialize()?.quadPoints;
     let path = "";
     if (quads?.length >= 8 && quads.length % 8 === 0) {
@@ -350,20 +414,21 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
         // Retain the native outline for skewed, non-rectangular or invalid quads.
         if (!(right > left && bottom > top) || !corners.every(([x, y]) =>
           (x === left || x === right) && (y === top || y === bottom))) break;
-        const band = fitTextBand(left, right, top, bottom, lines?.boxes, advances);
+        const band = fitTextBand(left, right, top, bottom, lines?.boxes, advances, canvas, basis);
         if (band.height <= 0) break;
-        if (quads.length === 8 && !band.baselineInset && band.top === top && band.bottom === bottom) break;
+        if (quads.length === 8 && band.baselineInset == null && band.top === top && band.bottom === bottom) break;
         points.push(band);
       }
       if (points.length === quads.length / 8) path = alignedTextPath(points, basis.height);
     }
-    textShapes.set(native, { key, path, lines, advances });
+    textShapes.set(native, { key, path, lines, advances, canvas });
     return path;
   }
 
   function paintHighlights(page, record, app) {
     const view = app.pdfViewer.getPageView?.(Number(page.dataset.pageNumber) - 1);
     let lines;
+    const canvas = isMac && view?.renderingState === 3 ? view.canvas : null;
     const byPath = new Map();
     for (const editor of page.querySelectorAll(".highlightEditor")) {
       const style = editor.querySelector(".internal")?.style.clipPath;
@@ -392,7 +457,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
       const native = editorId && !free && (app.pdfDocument?.annotationStorage?.getRawValue?.(editorId) ??
         view?.annotationEditorLayer?.annotationEditorLayer?.getEditorByUID?.(editorId));
       if (native && lines === undefined) lines = pageTextLines(page, record.wrapper, view?.viewport);
-      const normalized = normalizedEditorPath(native, view?.viewport, geometry, lines, native && advancesFor(view));
+      const normalized = normalizedEditorPath(native, view?.viewport, geometry, lines, native && advancesFor(view), canvas);
       const priority = ownership.get(uuid) ?? (generated.has(uuid) ? (fill.toLowerCase() === "#f69446" ? 1 : 0) : 2);
       const angle = view?.viewport?.rotation;
       const sideways = angle === 90 || angle === 270;
@@ -578,6 +643,7 @@ function installObReaderAnnotationPaint({ getApp, getDocumentId, getAnnotationId
   return { remember, schedule, dispose() {
     if (frame) cancelAnimationFrame(frame);
     observer.disconnect();
+    if (inkContext) inkContext.canvas.width = inkContext.canvas.height = 0;
     document.removeEventListener("selectionchange", schedule);
     window.removeEventListener("resize", schedule);
     for (const [page, record] of pages) removePage(page, record);

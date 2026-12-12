@@ -247,6 +247,48 @@ test("PDF.js paint composes overlapping marks and preserves native selection", {
     assert.deepEqual(rgb(144, 330), [255, 255, 255, 255], "rotation preserves the shifted edge");
     assert.deepEqual(rgb(270, 55), [255, 255, 255, 255], "rotation does not fill the old coordinates");
     await page.evaluate(() => alignedPaint.dispose());
+    await page.evaluate(() => {
+      const pg = document.querySelector(".page");
+      const wrapper = pg.querySelector(".canvasWrapper"), layer = pg.querySelector(".textLayer");
+      const box = { width: 440, height: 255, rotation: 0, scale: 1, transform: [1, 0, 0, 1, 0, 0],
+        convertToViewportPoint: (x, y) => [x, y] };
+      box.clone = () => box;
+      Object.assign(pg.style, { width: "440px", height: "255px" });
+      wrapper.replaceChildren();
+      pg.querySelectorAll(".highlightEditor").forEach(editor => editor.remove());
+      layer.removeAttribute("data-main-rotation");
+      layer.innerHTML = '<span style="left:20px;top:38px;width:190px;font-size:24px;--font-height:24px">实际字形</span>';
+      const canvas = document.createElement("canvas");
+      canvas.width = 880;
+      canvas.height = 510;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "white";
+      ctx.fillRect(0, 0, 880, 510);
+      ctx.fillStyle = "black";
+      for (const left of [22, 56, 91, 126, 161]) ctx.fillRect(left * 2, 42 * 2, 14 * 2, 12 * 2);
+      wrapper.append(canvas);
+      createMark(40, [20 / 440, 38 / 255, 190 / 440, 24 / 255], "#ffdd00", 0.4);
+      const native = { serialize: () => ({ quadPoints: [20, 38, 210, 38, 20, 62, 210, 62] }) };
+      const view = { viewport: box, renderingState: 3, canvas };
+      window.macPaint = installObReaderAnnotationPaint({
+        getApp: () => ({ pdfViewer: { viewer: document.querySelector("main"), getPageView: () => view },
+          pdfDocument: { annotationStorage: { getRawValue: () => native } } }),
+        getDocumentId: () => "simulated-mac-font-metrics",
+        getAnnotationId: id => id,
+        isMac: true,
+      });
+      macPaint.schedule();
+    });
+    await page.waitForSelector("svg[data-obreader-paint=highlights] path");
+    const macBand = await page.$eval("svg[data-obreader-paint=highlights] defs > path", path => {
+      const { y, height } = path.getBBox();
+      return { y, height };
+    });
+    assert.ok(Math.abs(macBand.y + macBand.height / 2 - 48) < 0.6,
+      "Mac centers the highlight on the canvas ink, including a correction upwards");
+    assert.ok(Math.abs(macBand.height - 24) < 0.2, "the correction preserves highlight height");
+    await page.evaluate(() => macPaint.dispose());
+
   } finally {
     await browser.close();
   }
