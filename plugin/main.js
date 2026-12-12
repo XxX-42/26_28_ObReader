@@ -4313,8 +4313,7 @@ class PdfReaderView extends EditableFileView {
         origin,
       };
       await this.plugin.annotationHost.handleMessage(this, message);
-      const changedIds = Array.isArray(message.operations) && message.operations.every(operation => typeof operation?.uuid === "string" && operation.uuid) ? message.operations.map(operation => operation.uuid) : null;
-      this.plugin.rectangleEmbeds?.invalidate(request.file.path, changedIds);
+      this.plugin.rectangleEmbeds?.invalidate(request.file.path);
     } catch (error) {
       this.recordSaveTiming({ requestId, documentId, status: "error", elapsedMs: performance.now() - saveStartedAt });
       this.postToViewer({
@@ -4663,7 +4662,7 @@ module.exports = class PdfWebReaderPlugin extends Plugin {
       log: (event, details) => this.sessionLog?.record("annotationStore", { event, ...details }),
     });
     this.rectangleDocumentPool = createRectangleDocumentPool(this);
-    this.rectangleEmbeds = createRectangleEmbeds({ plugin: this, Component,
+    this.rectangleEmbeds = createRectangleEmbeds({ plugin: this, Component, isMobile: Platform.isMobile,
       resolveTarget: (parsed, file, sourcePath) => this.resolveRectangleEmbedTarget(parsed, file, sourcePath),
       acquireDocument: (target, signal) => this.rectangleDocumentPool.acquire(target, signal),
     });
@@ -5656,7 +5655,7 @@ module.exports = class PdfWebReaderPlugin extends Plugin {
     return isPdfFile(direct) ? direct : null;
   }
 
-  async resolveReaderLinkDocument(parsed, linkPath, sourcePath = "") {
+  async resolveReaderLinkDocument(parsed, linkPath, sourcePath = "", includeAnnotationPage = false) {
     if (!parsed?.target && !parsed?.pageNumber) throw new Error("链接没有可识别的 Reader 目标。");
     let route = null;
     let file = null;
@@ -5766,26 +5765,26 @@ module.exports = class PdfWebReaderPlugin extends Plugin {
       const toRows = (value) => Array.isArray(value) ? value : Object.values(value || {});
       const rows = toRows(effective?.annotations);
       const tombstones = [...toRows(effective?.tombstones), ...toRows(effective?.deletionGuards)];
-      const row = rows.find((entry) => entry?.uuid === readerTarget.id && entry.deleted !== true &&
-        !tombstones.some((deleted) => deleted?.uuid === readerTarget.id));
+      const removed = new Set(tombstones.map(entry => entry?.uuid));
+      const row = rows.find(entry => entry?.uuid === readerTarget.id && !entry.deleted && !removed.has(entry.uuid));
       if (!row) throw new Error("批注目标已删除或不存在；链接不会重新绑定到其他批注。");
       readerTarget = { ...readerTarget, pageNumber: row.pageIndex + 1 };
+      if (includeAnnotationPage) {
+        const highlights = rows.filter(entry => entry?.pageIndex === row.pageIndex && entry.kind === "Highlight" &&
+          !entry.deleted && !removed.has(entry.uuid));
+        return { file, readerTarget, document: route, row, highlights };
+      }
     }
     return { file, readerTarget };
   }
 
   async resolveRectangleEmbedTarget(parsed, file, sourcePath) {
-    const resolved = await this.resolveReaderLinkDocument(parsed, file.path, sourcePath);
-    const target = resolved.readerTarget;
-    const document = await this.annotationHost.store.documentForIdentity({ docKey: target.docKey, documentId: target.documentId });
-    const snapshot = await this.annotationHost.store.readDocument(document, { readOnly: true });
-    const rows = Array.isArray(snapshot.annotations) ? snapshot.annotations : Object.values(snapshot.annotations || {});
-    const removed = [...(snapshot.tombstones || []), ...(snapshot.deletionGuards || [])];
-    const row = rows.find(row => row.uuid === target.id && !row.deleted && !removed.some(item => item.uuid === row.uuid));
-    if (!row) throw new Error("矩形目标已删除或不存在。");
+    const resolved = await this.resolveReaderLinkDocument(parsed, file.path, sourcePath, true);
+    const { document, row } = resolved;
+    if (!document || !row) throw new Error("矩形目标已删除或不存在。");
     const stat = await this.app.vault.adapter.stat(resolved.file.path);
     const paths = this.annotationHost.store.pathsFor?.(document);
-    return { ...resolved, document, row, sourceHash: document.source?.sourceHash,
+    return { ...resolved, sourceHash: document.source?.sourceHash,
       sourceVersion: `${stat?.mtime}:${stat?.size}`,
       annotationPath: paths?.snapshot || paths?.current };
   }
@@ -6055,11 +6054,6 @@ module.exports = class PdfWebReaderPlugin extends Plugin {
     if (pending.regionEmbed) {
       const currentRegion = () => isCurrent() && view.regionEmbedRequestId === message.requestId;
       const work = (this.autoCopyClipboardQueue || Promise.resolve()).catch(() => {}).then(async () => {
-        if(currentRegion() && this.rectangleEmbeds?.prepare) {
-          try { await this.rectangleEmbeds.prepare(parseReaderLinkFragment(fragment),view.documentFile||view.file,
-            view.iframe?.contentWindow?.document||globalThis.document,currentRegion); }
-          catch(error) { this.sessionLog?.record('readerAnchor',{event:'region-prepare-failed',message:String(error?.message||error)}); }
-        }
         if (currentRegion()) await this.copyReaderText(output);
       });
       this.autoCopyClipboardQueue = work;

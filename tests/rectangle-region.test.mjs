@@ -31,7 +31,7 @@ test('crop bounds honor CropBox, preserve PDF geometry, and bound output memory'
     return { convertToViewportRectangle: r => r.map(x => x * scale) };
   } };
   const result = cropViewport(page, rect, 2);
-  assert.ok(result.width * result.height <= 4_005_000);
+  assert.ok(result.width * result.height <= 2_000_000);
   assert.deepEqual(rect, [0,0,10000,10000]);
   assert.equal(result.cssWidth, 8000);
   assert.throws(() => cropViewport(page, [0,0,1,1]), /页面内/);

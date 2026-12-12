@@ -13,7 +13,7 @@ import { cleanupBrowserTestResources, attachCleanupErrors } from './browser-test
 import { resolveBrowserPath } from './browser-path.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-test('real PDF.js region images exclude native annotations, rotate correctly, refresh geometry and dispose', { timeout: 60000 }, async () => {
+test('real PDF.js regions composite stored highlights, refresh geometry and reclaim offscreen previews', { timeout: 90000 }, async t => {
   const pdf = await PDFDocument.create();
   for (const rotation of [0,90,180,270]) {
     const page = pdf.addPage([600,800]); page.setCropBox(30,40,540,740); page.setRotation(degrees(rotation));
@@ -46,9 +46,36 @@ test('real PDF.js region images exclude native annotations, rotate correctly, re
       lib.GlobalWorkerOptions.workerSrc='/vendor/pdfjs-generic-legacy/build/pdf.worker.mjs';
       const task=lib.getDocument('/fixture.pdf'); const pdf=await task.promise;
       window.fixtureDocument=pdf; window.fixtureTask=task;
-      const colors=[];
+      const colors=[], marked=[];
       for(let n=1;n<=4;n++) {
         const p=await pdf.getPage(n);
+        const rect = [205,110,245,150];
+        const hit = (left, right, color, origin) => {
+          const values=[left,143,right,143,left,119,right,119];
+          const bytes=new ArrayBuffer(values.length*4), view=new DataView(bytes);
+          values.forEach((value,index)=>view.setFloat32(index*4,value,true));
+          const quadPoints=left===200 ? {$type:'Float32Array',values} : left===211 ?
+            {$type:'Float32ArrayLE',length:values.length,base64:btoa(String.fromCharCode(...new Uint8Array(bytes)))} : values;
+          return {kind:'Highlight',origin,payload:{editor:{color,opacity:0.5,quadPoints}}};
+        };
+        const highlights = RectangleModule.regionHighlights([
+          hit(200,221,[255,255,0],'ai'), hit(211,232,[255,255,0],'ai'),
+          hit(226,248,[0,255,255],'manual'),
+        ], rect);
+        const coated = await RectangleModule.renderRegion(p,rect,{document,highlights});
+        const metrics = RectangleModule.cropViewport(p,rect);
+        const coatedBitmap = await createImageBitmap(coated.blob);
+        const sampleCanvas = document.createElement('canvas');
+        sampleCanvas.width=coated.width;sampleCanvas.height=coated.height;
+        const sample=sampleCanvas.getContext('2d');
+        sample.drawImage(coatedBitmap,0,0);
+        const pixelAt = (x,y) => {
+          const [px,py]=metrics.viewport.convertToViewportPoint(x,y);
+          return [...sample.getImageData(Math.floor(px-metrics.x),Math.floor(py-metrics.y),1,1).data];
+        };
+        marked.push([pixelAt(206,130),pixelAt(215,130),pixelAt(228,130),pixelAt(240,130),pixelAt(215,113)]);
+        coatedBitmap.close();
+        sampleCanvas.width=sampleCanvas.height=0;
         const viewport=p.getViewport({scale:3}),base=document.createElement('canvas');base.width=viewport.width;base.height=viewport.height;
         await p.render({canvasContext:base.getContext('2d'),viewport,annotationMode:0}).promise;
         const rendered={canvas:base,viewport,current:()=>true};
@@ -65,9 +92,16 @@ test('real PDF.js region images exclude native annotations, rotate correctly, re
         const bitmap=await createImageBitmap(image.blob); const canvas=document.createElement('canvas');canvas.width=bitmap.width;canvas.height=bitmap.height;
         const ctx=canvas.getContext('2d');ctx.drawImage(bitmap,0,0); colors.push([...ctx.getImageData(50,50,1,1).data]);bitmap.close();canvas.width=canvas.height=0;
       }
-      return colors;
+      return {colors,marked};
     });
-    for(const pixel of result) assert.deepEqual(pixel,[0,255,0,255],'unflattened PDF annotation must not enter cropped source image');
+    for (const [yellow, overlap, manualOverlap, manualOnly, clear] of result.marked) {
+      assert.deepEqual(yellow, overlap, 'same-color overlap must be applied once');
+      assert.equal(yellow[0],255);assert.equal(yellow[1],255);assert.ok(yellow[2]>=127 && yellow[2]<=128);
+      assert.deepEqual(manualOverlap,manualOnly,'manual color must cover AI');
+      assert.ok(manualOnly[0]>=127 && manualOnly[0]<=128);assert.equal(manualOnly[1],255);assert.equal(manualOnly[2],255);
+      assert.deepEqual(clear,[255,255,255,255]);
+    }
+    for(const pixel of result.colors) assert.deepEqual(pixel,[0,255,0,255],'unflattened PDF annotation must not enter cropped source image');
     const cropBenchmark=await page.evaluate(async()=>{
       const p=await fixtureDocument.getPage(1),runs=[];
       for(const rect of [[100,100,200,200],[100,100,350,350],[30,40,570,780]]){
@@ -87,14 +121,14 @@ test('real PDF.js region images exclude native annotations, rotate correctly, re
       const registry={embedByExtension:{pdf:original}};
       const file={path:'Books/A.pdf',basename:'A'};
       const row={uuid:'rect-uuid',kind:'Square',pageIndex:0,payload:{editor:{rect:[100,100,200,200]}}};
-      window.regionTest={file,row,registry,original,opened:[],renders:0,resolutions:0,deleted:false};
+      window.regionTest={file,row,registry,original,opened:[],renders:0,resolutions:0,deleted:false,highlights:[],cacheCalls:0};
+      const originalCacheOpen=CacheStorage.prototype.open;
+      CacheStorage.prototype.open=function(name){if(name==='obreader-cropped-regions-v1')regionTest.cacheCalls++;return originalCacheOpen.call(this,name);};
       const plugin={app:{embedRegistry:registry},openPdf:async(f,target)=>{regionTest.opened.push({path:f.path,target});}};
       regionTest.options={plugin,Component,
-        resolveTarget:async()=>{regionTest.resolutions++;if(regionTest.deleted)throw Error('矩形目标已删除');return {file:regionTest.file,document:{documentId:'D'},row,sourceHash:'verified',readerTarget:{kind:'annotation',id:row.uuid},annotationPath:'annotations/A.jsonl'};},
+        resolveTarget:async()=>{regionTest.resolutions++;if(regionTest.deleted)throw Error('矩形目标已删除');return {file:regionTest.file,document:{documentId:'D'},row,sourceHash:'verified',readerTarget:{kind:'annotation',id:row.uuid},annotationPath:'annotations/A.jsonl',highlights:regionTest.highlights};},
         acquireDocument:async()=>{regionTest.renders++;return {document:fixtureDocument,release(){}};}};
       regionTest.runtime=RectangleModule.createRectangleEmbeds(regionTest.options);
-      await regionTest.runtime.prepare({target:{kind:'annotation',id:row.uuid}},file,document);
-      if(regionTest.renders!==1)throw Error('preparing a copied region must render exactly one cropped image');
       regionTest.context={containerEl:document.getElementById('embed'),sourcePath:'Note.md'};
       regionTest.component=registry.embedByExtension.pdf(regionTest.context,file,'#page=1&obreader=ann.rect-uuid');
       regionTest.component.load();
@@ -112,17 +146,17 @@ test('real PDF.js region images exclude native annotations, rotate correctly, re
     assert.equal(await page.evaluate((before)=>regionTest.resolutions-before,beforeShared),1,'identical concurrent embeds share target resolution');
     const readPixel=()=>page.evaluate(async()=>{const image=document.querySelector('#embed img');await image.decode();const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;const ctx=canvas.getContext('2d');ctx.drawImage(image,0,0);return [...ctx.getImageData(50,50,1,1).data];});
     assert.deepEqual(await readPixel(),[0,255,0,255]);
-    await page.waitForFunction(async()=>{const c=await caches.open('obreader-cropped-regions-v1');return (await c.keys()).length>0;});
+    assert.equal(await page.evaluate(()=>regionTest.cacheCalls),0,'rectangle preview must never use Cache Storage');
     await page.evaluate(()=>{regionTest.runtime.dispose();regionTest.runtime=RectangleModule.createRectangleEmbeds(regionTest.options);
       regionTest.component=regionTest.registry.embedByExtension.pdf(regionTest.context,regionTest.file,'#page=1&obreader=ann.rect-uuid');regionTest.component.load();});
     await page.waitForSelector('#embed img');
     assert.deepEqual(await readPixel(),[0,255,0,255]);
-    assert.equal(await page.evaluate(()=>regionTest.renders),1,'new runtime reads persisted crop without acquiring a PDF');
+    assert.equal(await page.evaluate(()=>regionTest.renders),2,'new runtime must start with an empty in-memory cache');
     await page.click('#embed img');
     assert.deepEqual(await page.evaluate(()=>regionTest.opened),[{path:'Books/A.pdf',target:{kind:'annotation',id:'rect-uuid'}}]);
     const oldImage = await page.$eval('#embed img', image => image.src);
     await page.evaluate(()=>{regionTest.row.payload.editor.rect=[250,100,350,200];regionTest.runtime.invalidate('annotations/A.jsonl',['rect-uuid']);});
-    await page.waitForFunction((old)=>regionTest.renders===2&&document.querySelector('#embed img')?.src!==old,{},oldImage);
+    await page.waitForFunction((old)=>regionTest.renders===3&&document.querySelector('#embed img')?.src!==old,{},oldImage);
     assert.deepEqual(await readPixel(),[0,0,255,255],'current rect update must refresh crop with unchanged UUID');
     const unchangedImage = await page.$eval('#embed img', image => image.src);
     await page.evaluate(()=>regionTest.runtime.invalidate('annotations/A.jsonl',['different-uuid']));
@@ -130,7 +164,32 @@ test('real PDF.js region images exclude native annotations, rotate correctly, re
     await page.evaluate(()=>regionTest.runtime.invalidate('annotations/A.jsonl'));
     await page.waitForSelector('#embed img');
     assert.equal(await page.$eval('#embed img', image => image.src),unchangedImage,'unchanged image remains visible during file event');
-    assert.equal(await page.evaluate(()=>regionTest.renders),2,'equivalent region must reuse bounded image cache');
+    assert.equal(await page.evaluate(()=>regionTest.renders),3,'equivalent region must reuse bounded image cache');
+    await page.evaluate(()=>{
+      regionTest.highlights=[{kind:'Highlight', uuid:'highlight', payload:{editor:{
+        color:[255,255,0], opacity:0.5, quadPoints:[250,200,350,200,250,100,350,100],
+      }}}];
+      regionTest.runtime.invalidate('Books/A.pdf',['highlight']);
+    });
+    await page.waitForFunction(old=>document.querySelector('#embed img')?.src!==old,{},unchangedImage);
+    const markedPixel=await readPixel();
+    assert.equal(markedPixel[0],0);assert.equal(markedPixel[1],0);assert.ok(markedPixel[2]>=127 && markedPixel[2]<=128);
+    const markedUrl=await page.$eval('#embed img',image=>image.src);
+    await page.evaluate(()=>{regionTest.highlights=[];regionTest.runtime.invalidate('Books/A.pdf',['highlight']);});
+    await page.waitForFunction(old=>document.querySelector('#embed img')?.src!==old,{},markedUrl);
+    assert.deepEqual(await readPixel(),[0,0,255,255],'deleting the highlight restores the clean region');
+    const visibleUrl=await page.$eval('#embed img',image=>image.src);
+    await page.evaluate(()=>{
+      document.body.style.minHeight='3000px';
+      window.scrollTo(0,2000);
+    });
+    await page.waitForSelector('#embed .pdfReaderRectangleEmbedPlaceholder');
+    assert.equal(await page.$('#embed img'),null);
+    assert.equal(await page.evaluate(async url=>{try{await fetch(url);return true;}catch{return false;}},visibleUrl),false,'offscreen image URL must be revoked');
+    await page.evaluate(()=>window.scrollTo(0,0));
+    await page.waitForSelector('#embed img');
+    assert.deepEqual(await readPixel(),[0,0,255,255]);
+    assert.equal(await page.evaluate(()=>regionTest.cacheCalls),0);
     await page.evaluate(()=>{regionTest.file.path='Moved/新名称.pdf';regionTest.runtime.invalidate();});
     await page.waitForSelector('#embed img'); await page.click('#embed img');
     await page.waitForFunction(()=>regionTest.opened.at(-1)?.path==='Moved/新名称.pdf');
@@ -138,8 +197,48 @@ test('real PDF.js region images exclude native annotations, rotate correctly, re
     await page.evaluate(()=>{regionTest.deleted=true;regionTest.runtime.invalidate();});
     await page.waitForFunction(()=>document.getElementById('embed').textContent.includes('已删除'));
     assert.equal(await page.$('#embed img'),null);
-    const teardown=await page.evaluate(async()=>{regionTest.component.unload();regionTest.runtime.dispose();const r={size:regionTest.runtime.size,restored:regionTest.registry.embedByExtension.pdf===regionTest.original,children:document.getElementById('embed').children.length};await fixtureTask.destroy();return r;});
+    const teardown=await page.evaluate(async()=>{regionTest.component.unload();regionTest.runtime.dispose();const r={size:regionTest.runtime.size,restored:regionTest.registry.embedByExtension.pdf===regionTest.original,children:document.getElementById('embed').children.length};return r;});
     assert.deepEqual(teardown,{size:0,restored:true,children:0});
+    await page.evaluate(()=>{
+      const pngUrls=new Set(), make=URL.createObjectURL, revoke=URL.revokeObjectURL;
+      URL.createObjectURL=value=>{const url=make.call(URL,value);if(value.type==='image/png')pngUrls.add(url);return url;};
+      URL.revokeObjectURL=url=>{pngUrls.delete(url);return revoke.call(URL,url);};
+      const {options,registry,file}=regionTest;
+      const stress={pngUrls,components:[],rows:new Map()};
+      stress.runtime=RectangleModule.createRectangleEmbeds({...options,isMobile:true,
+        resolveTarget:async parsed=>({file,row:stress.rows.get(parsed.target.id),
+          document:{documentId:'D'},sourceHash:'verified',highlights:[],readerTarget:parsed.target,
+        })});
+      document.body.replaceChildren();
+      for(let i=0;i<40;i++){
+        const id='stress-'+i;
+        stress.rows.set(id,{uuid:id,kind:'Square',pageIndex:0,payload:{editor:{rect:[30,40,570,780]}}});
+        const slot=document.createElement('div');slot.style.height='850px';
+        const el=document.createElement('div');el.id=id;
+        document.body.append(slot);slot.append(el);
+        const component=registry.embedByExtension.pdf({containerEl:el,sourcePath:'Stress.md'},file,'#page=1&obreader=ann.'+id);
+        stress.components.push(component);component.load();
+      }
+      window.regionStress=stress;
+    });
+    let peakRetainedBytes=0;
+    for(let index=0;index<40;index++){
+      await page.evaluate(i=>document.getElementById('stress-'+i).scrollIntoView(),index);
+      await page.waitForSelector('#stress-'+index+' img');
+      const retained=await page.evaluate(()=>Array.from(document.querySelectorAll('.pdfReaderRectangleEmbed img'))
+        .reduce((bytes,img)=>bytes+img.naturalWidth*img.naturalHeight*4,0));
+      peakRetainedBytes=Math.max(peakRetainedBytes,retained);
+      assert.ok(retained<=16*1024*1024,'mounted preview RGBA exceeds mobile budget');
+    }
+    assert.ok(peakRetainedBytes>0);
+    const stressResult=await page.evaluate(async()=>{
+      const {runtime,pngUrls}=regionStress;
+      runtime.dispose();
+      await fixtureTask.destroy();
+      return {urls:pngUrls.size,views:runtime.size,images:document.querySelectorAll('img').length,cacheCalls:regionTest.cacheCalls};
+    });
+    assert.deepEqual(stressResult,{urls:0,views:0,images:0,cacheCalls:0});
+    t.diagnostic('40 visible previews, estimated peak retained RGBA '+peakRetainedBytes+' bytes; 0 PNG URLs after unload');
     assert.equal(createHash('sha256').update(bytes).digest('hex'),sourceHash);
   } catch(e) {error=e;await mkdir(path.join(root,'tests/artifacts/rectangle-region'),{recursive:true});if(page){await page.screenshot({path:path.join(root,'tests/artifacts/rectangle-region/browser-failure.png')});await writeFile(path.join(root,'tests/artifacts/rectangle-region/browser-failure.txt'),e.stack);}}
   finally {cleanup=await cleanupBrowserTestResources({browser,ownedPages:page?[page]:[],server});}

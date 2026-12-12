@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 const source = readFileSync(new URL("../viewer-adapter/obsidian-bridge.js", import.meta.url), "utf8");
-const start = source.indexOf("  function annotationSentenceForRect(");
+const start = source.indexOf("  function annotationGlyphsForRect(");
 const end = source.indexOf("\n  function groupSidebarSentenceBoxes(", start);
 assert.ok(start >= 0 && end > start);
-const sentenceForRect = vm.runInNewContext(`(${source.slice(start, end).trim()})`);
+const sentenceForRect = vm.runInNewContext("(() => {" + source.slice(start, end) + ";return annotationSentenceForRect;})()");
 
 test("separate boxes in one sentence resolve to the same full original sentence", () => {
   const text = "前文。原则是根本性的真理，它构成了行动的基础，通过行动实现愿望。下一句。";
@@ -86,4 +86,34 @@ test("a saved whole-sentence highlight includes spaces and final punctuation", (
   })()`);
   assert.equal(result[0].sentenceChars.map(c=>c.character).join(""), "甲 乙。");
   assert.deepEqual(Array.from(result[0].sentenceChars, c=>c.owner), [0,0,0,0]);
+});
+
+test("a multi-sentence rectangle preserves its border and nested saved highlight colors", () => {
+  const groupStart = source.indexOf("  function groupSidebarSentenceBoxes(");
+  const groupEnd = source.indexOf("\n  function annotationSentenceMarkdown(", groupStart);
+  const fixture = [
+    { uuid: "square", kind: "Square", pageIndex: 0, editorPayload: { rect: [20, 0, 90, 10], color: [0, 80, 220] } },
+    { uuid: "yellow", kind: "Highlight", pageIndex: 0, editorPayload: { quadPoints: [30,0,40,0,30,10,40,10], color: [255,255,0] } },
+    { uuid: "blue", kind: "Highlight", pageIndex: 0, editorPayload: { quadPoints: [70,0,80,0,70,10,80,10], color: [0,225,255] } },
+    { uuid: "ai", kind: "Highlight", pageIndex: 0, editorPayload: { quadPoints: [30,0,40,0,30,10,40,10], color: [255,120,0], origin: "ai" } },
+    { uuid: "outside", kind: "Highlight", pageIndex: 0, editorPayload: { quadPoints: [90,0,100,0,90,10,100,10], color: [255,0,0] } },
+  ];
+  const glyphs = [..."引言。甲乙。丙丁。尾句。"].map((character, i) => ({
+    character, rects: [{ left: i * 10, right: i * 10 + 10, top: 0, bottom: 10 }],
+  }));
+  const viewport = { width: 150, height: 100, convertToViewportPoint: (x, y) => [x, y] };
+  const div = { getBoundingClientRect: () => ({ width: 150, height: 100 }) };
+  const state = { app: { pdfViewer: { getPageView: () => ({ div, viewport }) } } };
+  const result = vm.runInNewContext(source.slice(start, end) + source.slice(groupStart, groupEnd) +
+    "\ngroupSidebarSentenceBoxes(fixture);", {
+    fixture, state, textLayerForPage: () => ({}), annotationSidebarTextGlyphs: () => glyphs,
+  });
+  const rectangle = result.find(item => item.uuid === "square");
+  const colored = Array.from(rectangle.sentenceChars.filter(part => part.rectHighlight),
+    part => [part.character, part.rectHighlight, rectangle.sentenceStyles[part.owner].kind]);
+  assert.deepEqual(colored, [
+    ["甲", "rgb(255, 255, 0)", "Square"],
+    ["丁", "rgb(0, 225, 255)", "Square"],
+  ]);
+  assert.equal(rectangle.uuids, undefined, "display colors must not attach sibling IDs to the rectangle");
 });

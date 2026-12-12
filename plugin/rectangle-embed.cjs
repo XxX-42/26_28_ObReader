@@ -1,7 +1,9 @@
 /* Copyright 2026 XxX-42 and contributors; SPDX-License-Identifier: Apache-2.0 */
 'use strict';
 const { parseReaderLinkFragment } = require('./reader-anchor-store.cjs');
-const { createRegionImageCache } = require('./region-image-cache.cjs');
+const MAX_PIXELS = 2_000_000;
+const MIB = 1024 * 1024;
+const canceled = () => new Error('区域渲染已取消。');
 
 function squareRegion(row) {
   const editor = row?.payload?.editor;
@@ -17,7 +19,7 @@ function squareRegion(row) {
   return { uuid: row.uuid, pageIndex: row.pageIndex, rect: normalized };
 }
 
-function cropViewport(page, rect, pixelRatio = 1) {
+function cropViewport(page, rect, pixelRatio = 1, maxPixels = MAX_PIXELS) {
   const [left, bottom, right, top] = page.view;
   const bounded = [Math.max(left, rect[0]), Math.max(bottom, rect[1]),
     Math.min(right, rect[2]), Math.min(top, rect[3])];
@@ -25,30 +27,143 @@ function cropViewport(page, rect, pixelRatio = 1) {
   let viewport = page.getViewport({ scale: 1 });
   const unit = viewport.convertToViewportRectangle(bounded);
   const width = Math.abs(unit[2] - unit[0]), height = Math.abs(unit[3] - unit[1]);
-  const scale = Math.min(Math.max(1, Math.min(2, pixelRatio)) * 3, Math.sqrt(4_000_000 / (width * height)));
+  if (!(width > 0 && height > 0)) throw new Error('区域渲染已取消。');
+  // Account for integer rounding and the per-axis canvas limit on mobile.
+  const limit = Math.max(1, Math.min(MAX_PIXELS, Math.floor(maxPixels)));
+  const maxEdge = Math.min(4096, limit);
+  const ideal = Math.min(Math.max(1, Math.min(2, pixelRatio)) * 3,
+    Math.sqrt(limit / (width * height)), maxEdge / Math.max(width, height));
+  let scale = ideal;
+  if (Math.max(1, Math.ceil(width * scale)) * Math.max(1, Math.ceil(height * scale)) > limit) {
+    let low = 0, high = scale;
+    for (let step = 0; step < 20; step++) {
+      const mid = (low + high) / 2;
+      if (Math.max(1, Math.ceil(width * mid)) * Math.max(1, Math.ceil(height * mid)) <= limit) low = mid;
+      else high = mid;
+    }
+    scale = low;
+  }
   viewport = page.getViewport({ scale });
   const box = viewport.convertToViewportRectangle(bounded);
   return { viewport, x: Math.min(box[0], box[2]), y: Math.min(box[1], box[3]),
-    width: Math.max(1, Math.ceil(Math.abs(box[2] - box[0]))),
-    height: Math.max(1, Math.ceil(Math.abs(box[3] - box[1]))), cssWidth: width };
+    width: Math.max(1, Math.ceil(width * scale)),
+    height: Math.max(1, Math.ceil(height * scale)), cssWidth: width };
 }
 
-// Source-only rendering. No AnnotationStorage, DOM annotation layer or PDF save.
-async function renderRegion(page, rect, { document, pixelRatio = 1, signal, onTask = () => {} }) {
-  if (signal?.aborted) throw new Error('区域渲染已取消。');
-  const crop = cropViewport(page, rect, pixelRatio);
+// Snapshots preserve typed-array tags rather than exposing live editor data.
+function storedFloats(value) {
+  if (Array.isArray(value) || (ArrayBuffer.isView(value) && Number.isInteger(value.length))) return value;
+  if (value?.$type === 'Float32Array' && Array.isArray(value.values)) return value.values;
+  if (value?.$type !== 'Float32ArrayLE' || !Number.isSafeInteger(value.length) ||
+      value.length <= 0 || typeof value.base64 !== 'string') return [];
+  let raw;
+  try { raw = atob(value.base64); }
+  catch { return []; }
+  if (raw.length !== value.length * 4) return [];
+  const bytes = Uint8Array.from(raw, char => char.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  return Float32Array.from({ length: value.length }, (_, index) => view.getFloat32(index * 4, true));
+}
+
+// PDF.js highlight quads are stored in text order: top left/right, then
+// bottom left/right. Keep each quad as a polygon across crop/rotation changes.
+function regionHighlights(rows, rect) {
+  const result = [];
+  for (const row of rows || []) {
+    const editor = row?.payload?.editor;
+    if (row?.deleted || row?.kind !== 'Highlight' || !editor) continue;
+    const { opacity = 1 } = editor;
+    const quadPoints = storedFloats(editor.quadPoints);
+    if (quadPoints.length % 8 || opacity <= 0 || opacity > 1 || !Number.isFinite(opacity)) continue;
+    const polygons = [];
+    for (let i = 0; i < quadPoints.length; i += 8) {
+      const quad = Array.from(quadPoints.slice(i, i + 8));
+      if (!quad.every(Number.isFinite)) continue;
+      const xs = [quad[0], quad[2], quad[4], quad[6]];
+      const ys = [quad[1], quad[3], quad[5], quad[7]];
+      if (Math.max(...xs) <= rect[0] || Math.min(...xs) >= rect[2] ||
+          Math.max(...ys) <= rect[1] || Math.min(...ys) >= rect[3]) continue;
+      polygons.push([quad[0], quad[1], quad[2], quad[3], quad[6], quad[7], quad[4], quad[5]]);
+    }
+    if (!polygons.length) continue;
+    const color = editor.color ?? [255, 255, 0];
+    const rgb = Array.from(color.$type === 'Uint8ClampedArray' ? color.values || [] : color);
+    if (rgb.length !== 3 || !rgb.every(channel => Number.isFinite(channel) && channel >= 0 && channel <= 255)) continue;
+    const origin = row.origin ?? editor.origin ?? row.provenance;
+    const generated = origin === 'ai' || origin === 'generated' ||
+      editor.generatedBy === 'montaigne-skill-annotations';
+    const priority = generated ? Number((row.level ?? editor.level) === 'focus') : 2;
+    result.push({ color: 'rgb(' + rgb.join(',') + ')', opacity, priority, polygons });
+  }
+  return result;
+}
+
+function paintHighlights(canvas, crop, highlights, document) {
+  if (!highlights.length) return;
+  const groups = new Map();
+  for (const { color, opacity, priority, polygons } of highlights) {
+    const key = JSON.stringify([priority, color, opacity]);
+    const group = groups.get(key) || { color, opacity, priority, polygons: [] };
+    for (const polygon of polygons) group.polygons.push(polygon);
+    // Last occurrence wins between differently colored groups of equal priority.
+    groups.delete(key);
+    groups.set(key, group);
+  }
+  const layers = [...groups.values()].sort((a, b) => a.priority - b.priority);
+  const ctx = canvas.getContext('2d');
+  const mask = document.createElement('canvas');
+  mask.width = crop.width; mask.height = crop.height;
+  const paint = mask.getContext('2d');
+  function fillPolygons(polygons) {
+    // Each quad is filled opaquely before group opacity is applied. This also
+    // avoids a hole when a malformed PDF stores quads with different winding.
+    for (const polygon of polygons) {
+      paint.beginPath();
+      for (let i = 0; i < polygon.length; i += 2) {
+        const [x, y] = crop.viewport.convertToViewportPoint(polygon[i], polygon[i + 1]);
+        if (i === 0) paint.moveTo(x - crop.x, y - crop.y);
+        else paint.lineTo(x - crop.x, y - crop.y);
+      }
+      paint.closePath();
+      paint.fill();
+    }
+  }
+  ctx.save();
+  try {
+    ctx.globalCompositeOperation = 'multiply';
+    for (const [index, layer] of layers.entries()) {
+      paint.clearRect(0, 0, crop.width, crop.height);
+      paint.globalCompositeOperation = 'source-over';
+      paint.fillStyle = layer.color;
+      fillPolygons(layer.polygons);
+      paint.globalCompositeOperation = 'destination-out';
+      for (const higher of layers.slice(index + 1)) fillPolygons(higher.polygons);
+      ctx.globalAlpha = layer.opacity;
+      ctx.drawImage(mask, 0, 0);
+    }
+  } finally {
+    ctx.restore();
+    mask.width = mask.height = 0;
+  }
+}
+
+async function renderRegion(page, rect, { document, pixelRatio = 1, maxPixels, highlights = [], signal, onTask = () => {} }) {
+  if (signal?.aborted) throw canceled();
+  const crop = cropViewport(page, rect, pixelRatio, maxPixels);
   const Offscreen = document.defaultView?.OffscreenCanvas;
   const canvas = typeof Offscreen?.prototype?.convertToBlob === 'function'
     ? new Offscreen(crop.width, crop.height) : document.createElement('canvas');
   canvas.width = crop.width; canvas.height = crop.height;
-  const task = page.render({ canvasContext: canvas.getContext('2d'), viewport: crop.viewport,
-    transform: [1, 0, 0, 1, -crop.x, -crop.y], annotationMode: 0, background: 'rgb(255,255,255)' });
-  onTask(task);
-  const cancel = () => task.cancel();
-  signal?.addEventListener('abort', cancel, { once: true });
+  let task;
+  const cancel = () => task?.cancel();
   try {
+    task = page.render({ canvasContext: canvas.getContext('2d'), viewport: crop.viewport,
+      transform: [1, 0, 0, 1, -crop.x, -crop.y], annotationMode: 0, background: 'rgb(255,255,255)' });
+    onTask(task);
+    signal?.addEventListener('abort', cancel, { once: true });
     await task.promise;
-    if (signal?.aborted) throw new Error('区域渲染已取消。');
+    if (signal?.aborted) throw canceled();
+    paintHighlights(canvas, crop, highlights, document);
     const blob = typeof canvas.convertToBlob === 'function' ? await canvas.convertToBlob({ type: 'image/png' })
       : await new Promise((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('无法生成区域图片。')), 'image/png'));
     return { blob, cssWidth: crop.cssWidth, width: crop.width, height: crop.height };
@@ -57,11 +172,12 @@ async function renderRegion(page, rect, { document, pixelRatio = 1, signal, onTa
   }
 }
 
-async function cropRenderedPage(page, rect, rendered, { document, pixelRatio = 1, signal }) {
-  if (!rendered?.canvas || !rendered.viewport || signal?.aborted) return null;
+async function cropRenderedPage(page, rect, rendered, { document, pixelRatio = 1, maxPixels, highlights = [], signal }) {
+  if (!rendered?.canvas || !rendered.viewport || rendered.viewport.rotation !== page.getViewport({ scale: 1 }).rotation ||
+      signal?.aborted) return null;
   // Embedded annotations may already be painted into the Viewer canvas.
   if ((await page.getAnnotations({ intent: 'display' })).length || signal?.aborted || !rendered.current()) return null;
-  const crop = cropViewport(page, rect, pixelRatio);
+  const crop = cropViewport(page, rect, pixelRatio, maxPixels);
   const bounded = [Math.max(page.view[0],rect[0]),Math.max(page.view[1],rect[1]),Math.min(page.view[2],rect[2]),Math.min(page.view[3],rect[3])];
   const box = rendered.viewport.convertToViewportRectangle(bounded);
   const ratioX = rendered.canvas.width / rendered.viewport.width, ratioY = rendered.canvas.height / rendered.viewport.height;
@@ -71,21 +187,24 @@ async function cropRenderedPage(page, rect, rendered, { document, pixelRatio = 1
   try {
     canvas.getContext('2d').drawImage(rendered.canvas, Math.min(box[0],box[2])*ratioX, Math.min(box[1],box[3])*ratioY,
       Math.abs(box[2]-box[0])*ratioX, Math.abs(box[3]-box[1])*ratioY,0,0,crop.width,crop.height);
+    paintHighlights(canvas, crop, highlights, document);
     const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/png'));
     if (!blob || signal?.aborted || !rendered.current()) return null;
     return { blob, cssWidth: crop.cssWidth, width: crop.width, height: crop.height };
   } finally { canvas.width = canvas.height = 0; }
 }
 
-function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocument }) {
+function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocument, isMobile = false }) {
   const registry = plugin.app.embedRegistry;
   if (typeof registry?.embedByExtension?.pdf !== 'function' || typeof Component !== 'function') return null;
   const original = registry.embedByExtension.pdf;
   const components = new Set(), cache = new Map();
-  const diskCache = createRegionImageCache(plugin.app.vault?.adapter?.basePath || plugin.app.vault?.getName?.() || '');
+  const budget = (isMobile ? 16 : 32) * MIB;
+  const pendingRenders = new Map();
+  let liveBytes = 0, draining = false;
   const resolving = new Map(), resolvedTargets = new Map();
   let resolutionGeneration = 0;
-  let disposed = false, queue = Promise.resolve(), cachedBytes = 0;
+  let disposed = false, cachedBytes = 0;
   function resolveShared(parsed, file, sourcePath) {
     const key = JSON.stringify([resolutionGeneration, file.path, sourcePath, parsed]);
     if (resolvedTargets.has(key)) return Promise.resolve(resolvedTargets.get(key));
@@ -104,42 +223,96 @@ function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocume
     }
     return pending;
   }
-  const enqueue = fn => {
-    const result = queue.then(() => { if (disposed) throw new Error('阅读器已关闭。'); return fn(); });
-    queue = result.catch(() => {}); return result;
-  };
-  function remember(key, result) {
-    cache.set(key, result); cachedBytes += result.blob.size;
-    while (cache.size > 16 || cachedBytes > 32 * 1024 * 1024) {
-      const first = cache.keys().next().value; cachedBytes -= cache.get(first).blob.size; cache.delete(first);
-    }
+  function cancelQueued(owner) {
+    const job = pendingRenders.get(owner);
+    if (!job) return;
+    pendingRenders.delete(owner);
+    job.resolve();
   }
-  function imageKey(target,region,ownerDocument) {
-    return JSON.stringify([target.document.documentId,target.sourceHash,target.sourceVersion,region.uuid,region.pageIndex,region.rect,
-      Math.min(2,ownerDocument.defaultView?.devicePixelRatio||1),3]);
+
+  async function drain() {
+    if (draining || disposed) return;
+    draining = true;
+    try {
+      while (!disposed && pendingRenders.size) {
+        const [owner, job] = pendingRenders.entries().next().value;
+        pendingRenders.delete(owner);
+        try { job.resolve(await job.run()); }
+        catch (error) { job.reject(error); }
+      }
+    } finally { draining = false; }
   }
-  async function regionImage(target, region, ownerDocument, signal, current, persist=true) {
-    const key=imageKey(target,region,ownerDocument);
-    return enqueue(async()=>{
-      if(!current())throw Error('区域渲染已取消。');
-      if(cache.has(key)){const value=cache.get(key);cache.delete(key);cache.set(key,value);return value;}
-      const saved=await diskCache.get(key);
-      if(!current())throw Error('区域渲染已取消。');
-      if(saved){remember(key,saved);return saved;}
-      const lease=await acquireDocument(target,signal);
-      try {
-        if(!current())throw Error('区域渲染已取消。');
-        const page=await lease.document.getPage(region.pageIndex+1);
-        const options={document:lease.renderDocument||ownerDocument,pixelRatio:ownerDocument.defaultView?.devicePixelRatio||1,signal};
-        const image=await cropRenderedPage(page,region.rect,lease.renderedPage?.(region.pageIndex),options)||await renderRegion(page,region.rect,options);
-        if(current()){remember(key,image);if(persist)void diskCache.put(key,image);}return image;
-      } finally {await lease.release?.();}
+
+  function enqueue(owner, run) {
+    cancelQueued(owner);
+    if (disposed) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      pendingRenders.set(owner, { run, resolve, reject });
+      void drain();
     });
   }
+
+  function removeCached(key) {
+    const result = cache.get(key);
+    if (!result) return;
+    cachedBytes -= result.blob.size;
+    cache.delete(key);
+  }
+
+  function trimCache() {
+    while (cache.size && (cache.size > 16 || cachedBytes + liveBytes > budget)) {
+      removeCached(cache.keys().next().value);
+    }
+  }
+
+  function remember(key, result) {
+    removeCached(key);
+    cache.set(key, result);
+    cachedBytes += result.blob.size;
+    trimCache();
+  }
+
+  function imageKey(target, region, ownerDocument, highlights) {
+    return JSON.stringify([target.document.documentId, target.sourceHash, target.sourceVersion,
+      region.uuid, region.pageIndex, region.rect, Math.min(2, ownerDocument.defaultView?.devicePixelRatio || 1),
+      highlights]);
+  }
+
+  function renderImage(embed, target, region, highlights, key, signal, current) {
+    const ownerDocument = embed.containerEl.ownerDocument;
+    return enqueue(embed, async () => {
+      if (!current()) return;
+      const maxPixels = Math.min(MAX_PIXELS, Math.floor((budget - liveBytes + embed.imageBytes) / 4));
+      if (maxPixels < 4096) {
+        embed.waitingForSpace = true;
+        return;
+      }
+      embed.waitingForSpace = false;
+      let image = cache.get(key);
+      if (!image || image.width * image.height > maxPixels) {
+        const lease = await acquireDocument(target, signal);
+        try {
+          if (!current()) return;
+          const page = await lease.document.getPage(region.pageIndex + 1);
+          const options = { document: lease.renderDocument || ownerDocument,
+            pixelRatio: ownerDocument.defaultView?.devicePixelRatio || 1, maxPixels, highlights, signal };
+          image = await cropRenderedPage(page, region.rect, lease.renderedPage?.(region.pageIndex), options) ||
+            await renderRegion(page, region.rect, options);
+        } finally {
+          await lease.release?.();
+        }
+      }
+      if (!current()) return;
+      embed.installPreview(target, region, key, image);
+      remember(key, image);
+    });
+  }
+
   class RegionEmbed extends Component {
     constructor(context, file, subpath, parsed) {
       super(); this.context = context; this.file = file; this.subpath = subpath; this.parsed = parsed;
       this.containerEl = context.containerEl; this.generation = 0; this.disposed = false;
+      this.imageBytes = 0;
     }
     onload() {
       components.add(this);
@@ -154,7 +327,14 @@ function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocume
           const visible = entries.some(entry => entry.isIntersecting);
           if (visible === this.visible) return;
           this.visible = visible;
-          if (visible) this.loadFile(); else this.abort?.abort();
+          if (visible) this.loadFile();
+          else {
+            this.abort?.abort();
+            cancelQueued(this);
+            this.pendingLoad = null;
+            this.waitingForSpace = false;
+            this.releasePreview(true);
+          }
         });
         this.observer.observe(this.containerEl);
       } else { this.visible = true; this.loadFile(); }
@@ -162,10 +342,35 @@ function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocume
     loadFile() {
       if (!this.visible) return Promise.resolve();
       if (this.pendingLoad) return this.pendingLoad;
-      this.pendingLoad = Promise.resolve().then(() => this.refresh({ checkUnchanged: !!this.target })).finally(() => { this.pendingLoad = null; });
-      return this.pendingLoad;
+      const work = Promise.resolve().then(() => this.refresh({ checkUnchanged: !!this.target })).finally(() => {
+        if (this.pendingLoad === work) this.pendingLoad = null;
+      });
+      this.pendingLoad = work;
+      return work;
+    }
+    releasePreview(placeholder = false) {
+      if (!this.imageUrl) return;
+      this.containerEl.replaceChildren();
+      URL.revokeObjectURL(this.imageUrl);
+      this.imageUrl = null;
+      liveBytes -= this.imageBytes;
+      this.imageBytes = 0;
+      if (placeholder && this.geometry) {
+        const { width, height, cssWidth } = this.geometry;
+        const space = this.containerEl.ownerDocument.createElement('div');
+        space.className = 'pdfReaderRectangleEmbedPlaceholder';
+        space.style.cssText = 'max-width:100%;width:' + cssWidth + 'px;aspect-ratio:' + width + '/' + height;
+        this.containerEl.append(space);
+      }
+      queueMicrotask(() => {
+        if (disposed || budget - liveBytes < 4096 * 4) return;
+        for (const component of components) {
+          if (component.waitingForSpace && component.visible) void component.loadFile();
+        }
+      });
     }
     showMessage(message) {
+      this.releasePreview();
       this.containerEl.replaceChildren();
       const text = this.containerEl.ownerDocument.createElement('span');
       text.className = 'pdfReaderRectangleEmbedStatus';
@@ -178,7 +383,7 @@ function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocume
     async refresh({ checkUnchanged = false } = {}) {
       if (disposed || this.disposed || this.fallback || !this.visible) return;
       const generation = ++this.generation;
-      this.abort?.abort(); this.abort = new AbortController();
+      this.abort?.abort(); cancelQueued(this); this.abort = new AbortController();
       const signal = this.abort.signal;
       const current = () => !disposed && !this.disposed && generation === this.generation && !signal.aborted;
       if (!checkUnchanged || !this.target) this.showMessage('正在加载矩形区域…');
@@ -186,43 +391,48 @@ function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocume
         const target = await resolveShared(this.parsed, this.file, this.context.sourcePath || '');
         if (!current()) return;
         const region = squareRegion(target.row);
-        if (checkUnchanged && this.target && region && this.containerEl.querySelector('img')) {
-          if (this.renderedImageKey === imageKey(target, region, this.containerEl.ownerDocument)) { this.target = target; return; }
-        }
         if (!region) {
+          this.releasePreview();
           this.containerEl.replaceChildren(); this.containerEl.classList.remove('pdfReaderRectangleEmbed');
           this.fallback = this.addChild(original(this.context, target.file, this.subpath));
           await this.fallback.loadFile?.(); return;
         }
-        this.target = target;
-        const result = await regionImage(target,region,this.containerEl.ownerDocument,signal,current);
-        if (!current()) return;
-        if (this.imageUrl) URL.revokeObjectURL(this.imageUrl);
-        this.imageUrl = URL.createObjectURL(result.blob);
-        const image = this.containerEl.ownerDocument.createElement('img');
-        image.className = 'pdfReaderRectangleEmbedImage'; image.src = this.imageUrl;
-        image.alt = `${target.file.basename || target.file.path} · p${region.pageIndex + 1}`;
-        image.style.cssText = `max-width:100%;width:${result.cssWidth}px;height:auto;display:block;cursor:pointer`;
-        image.tabIndex = 0; image.setAttribute('role', 'link');
-        const open = event => {
-          if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
-          event.preventDefault(); event.stopPropagation();
-          // Re-resolve at activation: rename/delete/source changes must not use
-          // a stale file object or resurrect a removed UUID.
-          void resolveTarget(this.parsed, this.file, this.context.sourcePath || '')
-            .then(value => !disposed && !this.disposed && plugin.openPdf(value.file, value.readerTarget))
-            .catch(error => !disposed && !this.disposed && this.showMessage(error.message));
-        };
-        image.addEventListener('click', open); image.addEventListener('keydown', open);
-        this.renderedImageKey = imageKey(target, region, this.containerEl.ownerDocument);
-        this.containerEl.setAttribute('aria-busy', 'false');
-        this.containerEl.replaceChildren(image);
+        const highlights = regionHighlights(target.highlights, region.rect);
+        const key = imageKey(target, region, this.containerEl.ownerDocument, highlights);
+        this.target = { file: target.file, annotationPath: target.annotationPath };
+        if (checkUnchanged && this.imageUrl && this.renderedImageKey === key) return;
+        await renderImage(this, target, region, highlights, key, signal, current);
       } catch (error) {
-        if (current()) this.showMessage(`区域不可用：${error.message || error}`);
+        if (current()) this.showMessage('区域不可用：' + (error.message || error));
       }
     }
-    invalidate(path, ids = null) {
-      if (this.disposed || (ids && !ids.has(this.parsed.target?.id))) return;
+    installPreview(target, region, key, result) {
+      this.releasePreview();
+      this.imageUrl = URL.createObjectURL(result.blob);
+      this.imageBytes = result.width * result.height * 4;
+      liveBytes += this.imageBytes;
+      this.geometry = { width: result.width, height: result.height, cssWidth: result.cssWidth };
+      const image = this.containerEl.ownerDocument.createElement('img');
+      image.className = 'pdfReaderRectangleEmbedImage'; image.src = this.imageUrl;
+      image.alt = `${target.file.basename || target.file.path} · p${region.pageIndex + 1}`;
+      image.style.cssText = `max-width:100%;width:${result.cssWidth}px;height:auto;display:block;cursor:pointer`;
+      image.tabIndex = 0; image.setAttribute('role', 'link');
+      const open = event => {
+        if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault(); event.stopPropagation();
+        // Re-resolve at activation: rename/delete/source changes must not use
+        // a stale file object or resurrect a removed UUID.
+        void resolveTarget(this.parsed, this.file, this.context.sourcePath || '')
+          .then(value => !disposed && !this.disposed && plugin.openPdf(value.file, value.readerTarget))
+          .catch(error => !disposed && !this.disposed && this.showMessage(error.message));
+      };
+      image.addEventListener('click', open); image.addEventListener('keydown', open);
+      this.renderedImageKey = key;
+      this.containerEl.setAttribute('aria-busy', 'false');
+      this.containerEl.replaceChildren(image);
+    }
+    invalidate(path) {
+      if (this.disposed || !this.visible) return;
       const target = this.target;
       if (!path || path === this.file.path || path === target?.file.path || path === target?.annotationPath) {
         if (this.refreshQueued) return;
@@ -232,7 +442,8 @@ function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocume
     }
     onunload() {
       this.disposed = true; ++this.generation; this.abort?.abort(); this.observer?.disconnect(); components.delete(this);
-      if (this.imageUrl) URL.revokeObjectURL(this.imageUrl); this.imageUrl = null;
+      cancelQueued(this);
+      this.releasePreview();
       this.containerEl.classList.remove('pdfReaderRectangleEmbed'); this.containerEl.replaceChildren();
     }
   }
@@ -243,25 +454,21 @@ function createRectangleEmbeds({ plugin, Component, resolveTarget, acquireDocume
   };
   registry.embedByExtension.pdf = wrapper;
   return {
-    async prepare(parsed,file,ownerDocument,isCurrent=()=>true) {
-      const current=()=>!disposed&&isCurrent();
-      const target=await resolveTarget(parsed,file,'');
-      const region=squareRegion(target.row);
-      if(!region||!current())return;
-      const image=await regionImage(target,region,ownerDocument,undefined,current,false);
-      if(current())await diskCache.put(imageKey(target,region,ownerDocument),image);
+    invalidate(path) {
+      ++resolutionGeneration;
+      resolvedTargets.clear();
+      for (const component of components) component.invalidate(path);
     },
-    invalidate(path, uuids = null) { ++resolutionGeneration; resolvedTargets.clear(); const ids = Array.isArray(uuids) ? new Set(uuids) : null; for (const component of components) component.invalidate(path, ids); },
     dispose() {
       disposed = true;
-      diskCache.dispose();
       if (registry.embedByExtension.pdf === wrapper) registry.embedByExtension.pdf = original;
-      for (const component of [...components]) component.unload(); cache.clear(); resolving.clear(); resolvedTargets.clear(); cachedBytes = 0;
+      for (const component of [...components]) component.unload();
+      cache.clear(); resolving.clear(); resolvedTargets.clear(); cachedBytes = 0;
     },
     get size() { return components.size; },
   };
 }
-module.exports = { squareRegion, cropViewport, renderRegion, cropRenderedPage, createRectangleEmbeds };
+module.exports = { squareRegion, cropViewport, renderRegion, cropRenderedPage, regionHighlights, createRectangleEmbeds };
 
 // Borrow open Reader documents. Independently opened documents are released as
 // soon as their crop is rendered; only cropped images are kept in the cache.

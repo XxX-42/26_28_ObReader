@@ -2213,7 +2213,7 @@
     return "（目标文字暂不可用）";
   }
 
-  function annotationSentenceForRect(glyphs, box) {
+  function annotationGlyphsForRect(glyphs, box) {
     if (!Array.isArray(glyphs) || !box) return null;
     const hits = [];
     const covered = [];
@@ -2230,7 +2230,12 @@
         return area > 0 && overlap / area >= 0.9;
       })) covered.push(i);
     }
-    if (!hits.length) return null;
+    return { hits, covered };
+  }
+
+  function annotationSentenceForRect(glyphs, box, coverage = annotationGlyphsForRect(glyphs, box)) {
+    if (!coverage?.hits.length) return null;
+    const { hits, covered } = coverage;
     let start = 0, end = glyphs.length, quote = null;
     const closes = { "“": "”", "‘": "’", "「": "」", "『": "』" };
     const terminal = /[。！？!?]/u;
@@ -2251,13 +2256,26 @@
     return text && text.length <= 180 ? { start, end, text, covered, hits } : null;
   }
 
+  function sidebarMarkColor(item) {
+    const raw = item.editorPayload?.color;
+    const color = Array.isArray(raw) || ArrayBuffer.isView(raw) ? Array.from(raw).slice(0, 3) : null;
+    return color?.length === 3 && color.every(n => Number.isFinite(n) && n >= 0 && n <= 255)
+      ? "rgb(" + color.map(Math.round).join(", ") + ")" : item.kind === "Square" ? "#d33b30" : "#fff066";
+  }
+
   function groupSidebarSentenceBoxes(items) {
     if (typeof state === "undefined" || !state?.app?.pdfViewer) return items;
     const groups = new Map();
+    const rectanglePages = new Set(items.filter(item => item.kind === "Square").map(item => item.pageIndex));
+    const pageHighlights = new Map();
     for (const item of items) {
       if (item.kind !== "Square" && item.kind !== "Highlight") continue;
       const raw = item.kind === "Square" ? item.editorPayload?.rect : item.editorPayload?.quadPoints;
-      const coords = ArrayBuffer.isView(raw) ? Array.from(raw) : Array.isArray(raw) ? raw : raw?.values;
+      let decoded = raw;
+      if (raw?.$type === "Float32ArrayLE") {
+        try { decoded = decodeExternalValue(raw); } catch { continue; }
+      }
+      const coords = ArrayBuffer.isView(decoded) ? Array.from(decoded) : Array.isArray(decoded) ? decoded : decoded?.values;
       const stride = item.kind === "Square" ? 4 : 8;
       if (!Array.isArray(coords) || coords.length < stride || coords.length % stride || !coords.every(Number.isFinite)) continue;
       const view = state.app.pdfViewer.getPageView?.(item.pageIndex);
@@ -2271,6 +2289,16 @@
       const glyphs = liveGlyphs?.length ? liveGlyphs : cached?.glyphs;
       if (!viewport || !bounds?.width || !bounds?.height || !glyphs?.length) continue;
       const sx = bounds.width / viewport.width, sy = bounds.height / viewport.height;
+      let highlights, mark;
+      if (item.kind === "Highlight" && rectanglePages.has(item.pageIndex)) {
+        highlights = pageHighlights.get(item.pageIndex);
+        if (!highlights) pageHighlights.set(item.pageIndex, highlights = new Map());
+        const editor = item.editorPayload;
+        const origin = editor?.origin ?? item.provenance;
+        const generated = ["ai", "generated"].includes(origin) || editor?.generatedBy === "montaigne-skill-annotations";
+        const priority = generated ? Number((item.level ?? editor?.level) === "focus") : 2;
+        mark = { color: sidebarMarkColor(item), priority };
+      }
       for (let offset = 0; offset < coords.length; offset += stride) {
         let points;
         try {
@@ -2279,7 +2307,11 @@
         } catch { continue; }
         const box = { left: Math.min(...points.map(p => p[0])) * sx, right: Math.max(...points.map(p => p[0])) * sx,
           top: Math.min(...points.map(p => p[1])) * sy, bottom: Math.max(...points.map(p => p[1])) * sy };
-        const sentence = annotationSentenceForRect(glyphs, box);
+        const coverage = annotationGlyphsForRect(glyphs, box);
+        if (highlights) for (const index of coverage.hits) {
+          if (!highlights.has(index) || highlights.get(index).priority <= mark.priority) highlights.set(index, mark);
+        }
+        const sentence = annotationSentenceForRect(glyphs, box, coverage);
         if (!sentence) continue;
         const key = `${item.pageIndex}:${sentence.start}:${sentence.end}`;
         const group = groups.get(key) || { sentence, items: [], selections: [], glyphs };
@@ -2312,19 +2344,30 @@
       }
       const owners = new Map();
       selections.forEach((indexes, index) => indexes.forEach((glyphIndex) => {
-        if (!owners.has(glyphIndex)) owners.set(glyphIndex, index);
+        const prior = owners.get(glyphIndex);
+        if (prior === undefined || (group[index].kind === "Square" && group[prior].kind !== "Square")) owners.set(glyphIndex, index);
       }));
       const chars = [];
+      const marks = pageHighlights.get(first.pageIndex);
       for (let i = sentence.start; i < sentence.end; i++) {
         const character = glyphs[i].character;
         if (/\s/u.test(character)) {
           if (chars.length && chars.at(-1).character !== " ") chars.push({ character: " ", owner: null });
-        } else chars.push({ character, owner: owners.get(i) ?? null });
+        } else {
+          const owner = owners.get(i) ?? null;
+          const part = { character, owner };
+          const mark = owner !== null && group[owner].kind === "Square" ? marks?.get(i) : null;
+          if (mark) part.rectHighlight = mark.color;
+          chars.push(part);
+        }
       }
       if (chars.at(-1)?.character === " ") chars.pop();
       for (let i = 1; i + 1 < chars.length; i++) {
         if (chars[i].character === " " && chars[i - 1].owner !== null && chars[i - 1].owner === chars[i + 1].owner) {
           chars[i].owner = chars[i - 1].owner;
+          if (chars[i - 1].rectHighlight && chars[i - 1].rectHighlight === chars[i + 1].rectHighlight) {
+            chars[i].rectHighlight = chars[i - 1].rectHighlight;
+          }
         }
       }
       first.sentenceChars = chars;
@@ -2710,7 +2753,7 @@
         const text = document.createElement("div");
         text.className = "sidebarCommentText";
         if (Array.isArray(item.sentenceChars)) {
-          let run = null, owner = null;
+          let run = null, owner = null, plainText = null, markRun = null, markColor = null;
           for (const part of item.sentenceChars) {
             if (!run || part.owner !== owner) {
               owner = part.owner;
@@ -2721,8 +2764,28 @@
                 if (style?.color) run.style.setProperty("--pdf-reader-sentence-color", style.color);
               }
               text.append(run);
+              plainText = null;
+              markRun = null;
+              markColor = null;
             }
-            run.textContent += part.character;
+            if (part.rectHighlight) {
+              if (!markRun || markColor !== part.rectHighlight) {
+                markColor = part.rectHighlight;
+                const mark = document.createElement("span");
+                mark.className = "pdfReaderSentenceHighlight";
+                mark.style.setProperty("--pdf-reader-sentence-color", markColor);
+                markRun = document.createTextNode("");
+                mark.append(markRun);
+                run.append(mark);
+              }
+              markRun.appendData(part.character);
+              plainText = null;
+            } else {
+              if (!plainText) run.append(plainText = document.createTextNode(""));
+              plainText.appendData(part.character);
+              markRun = null;
+              markColor = null;
+            }
           }
         } else text.textContent = item.displayText;
         text.title = item.displayText;
